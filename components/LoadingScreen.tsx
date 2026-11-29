@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { RefreshCw, Download, Shield } from './Icons';
+import { createActiveClock } from '../utils/activeTime';
 import { isDesktopApp } from '../utils/runtime';
 import { useWallet } from '../services/WalletContext';
 import { isDesktop } from '../utils/device';
@@ -109,11 +110,24 @@ const LoadingScreen: React.FC<LoadingScreenProps> = ({ onComplete }) => {
   const loadingTelemetryStartedAtRef = useRef(Date.now());
   const firstProgressReportedRef = useRef(false);
   const terminalTelemetryReportedRef = useRef(false);
-  const lastProgressChangeAtRef = useRef(Date.now());
+  const stallClockRef = useRef<ReturnType<typeof createActiveClock> | null>(null);
+  const lastProgressChangeAtRef = useRef(0);
   const lastTelemetryPercentageRef = useRef(0);
   const lastTelemetryStatusRef = useRef('');
   const lastScanActivitySignatureRef = useRef('');
   const stallThresholdsReportedRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    if (!scanInitiated) return;
+    const clock = createActiveClock(true);
+    stallClockRef.current = clock;
+    lastProgressChangeAtRef.current = clock.now();
+    stallThresholdsReportedRef.current.clear();
+    return () => {
+      clock.dispose();
+      stallClockRef.current = null;
+    };
+  }, [scanInitiated]);
 
   const { walletHeight, daemonHeight, scanStartHeight } = wallet.syncStatus;
 
@@ -157,7 +171,7 @@ const LoadingScreen: React.FC<LoadingScreenProps> = ({ onComplete }) => {
     restoreSessionProgressKeyRef.current = progressKey;
     setMaxProgress(0);
     lastTelemetryPercentageRef.current = 0;
-    lastProgressChangeAtRef.current = Date.now();
+    lastProgressChangeAtRef.current = stallClockRef.current?.now() ?? 0;
     stallThresholdsReportedRef.current.clear();
   }, [
     wallet.scanSession?.id,
@@ -359,14 +373,14 @@ const LoadingScreen: React.FC<LoadingScreenProps> = ({ onComplete }) => {
     if (!scanInitiated) return;
     if ((isScanning || progress || wallet.syncStatus.isSyncing) && scanActivitySignature !== lastScanActivitySignatureRef.current) {
       lastScanActivitySignatureRef.current = scanActivitySignature;
-      lastProgressChangeAtRef.current = Date.now();
+      lastProgressChangeAtRef.current = stallClockRef.current?.now() ?? 0;
       stallThresholdsReportedRef.current.clear();
     }
     const statusChanged = statusMessage !== lastTelemetryStatusRef.current;
     if (percentage > lastTelemetryPercentageRef.current + 0.5 || statusChanged) {
       lastTelemetryPercentageRef.current = Math.max(lastTelemetryPercentageRef.current, percentage);
       lastTelemetryStatusRef.current = statusMessage;
-      lastProgressChangeAtRef.current = Date.now();
+      lastProgressChangeAtRef.current = stallClockRef.current?.now() ?? 0;
       stallThresholdsReportedRef.current.clear();
     }
     if (!firstProgressReportedRef.current && percentage > 0) {
@@ -385,7 +399,9 @@ const LoadingScreen: React.FC<LoadingScreenProps> = ({ onComplete }) => {
   useEffect(() => {
     if (!scanInitiated || hasVerifiedCompletion || restoreScanFailed || (!isScanning && wallet.lastSuccessfulScanAt > 0 && scanCommitVerified)) return;
     const interval = window.setInterval(() => {
-      const stalledForMs = Date.now() - lastProgressChangeAtRef.current;
+      const clock = stallClockRef.current;
+      if (!clock || document.visibilityState === 'hidden' || navigator.onLine === false) return;
+      const stalledForMs = clock.now() - lastProgressChangeAtRef.current;
       for (const thresholdMs of [60000, 180000, 300000]) {
         if (stalledForMs >= thresholdMs && !stallThresholdsReportedRef.current.has(thresholdMs)) {
           stallThresholdsReportedRef.current.add(thresholdMs);

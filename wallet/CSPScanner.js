@@ -88,7 +88,7 @@ class CSPScanner {
         this._recentErrors = 0;
         this._lastTuneAt = 0;
         this._uiLagEwmaMs = 0;
-        this._uiLagTimer = null;
+        this._stopUiLagMonitor = null;
         this._rampInProgress = false;
 
         this.DEBUG = options.debug || false;
@@ -322,32 +322,47 @@ class CSPScanner {
     }
 
     startUiLagMonitor() {
-        if (this._uiLagTimer) return;
-        const tick = () => {
-            const t0 = performance.now();
-            requestAnimationFrame(() => {
-                const lag = performance.now() - t0;
+        if (this._stopUiLagMonitor) return;
+        let frame = null;
+        const sample = () => {
+            if (this.isDocumentHidden() || frame !== null) return;
+            const startedAt = performance.now();
+            frame = requestAnimationFrame(() => {
+                frame = null;
+                if (this.isDocumentHidden()) return;
+                const lag = performance.now() - startedAt;
                 this._uiLagEwmaMs = this._uiLagEwmaMs ? (0.8 * this._uiLagEwmaMs + 0.2 * lag) : lag;
             });
         };
-
-        this._uiLagTimer = setInterval(tick, 1000);
-        tick();
+        const cancelFrame = () => {
+            if (frame !== null) cancelAnimationFrame(frame);
+            frame = null;
+        };
+        const visibilityChanged = () => {
+            if (this.isDocumentHidden()) cancelFrame();
+            else sample();
+        };
+        const timer = setInterval(sample, 1000);
+        document.addEventListener('visibilitychange', visibilityChanged);
+        this._stopUiLagMonitor = () => {
+            clearInterval(timer);
+            cancelFrame();
+            document.removeEventListener('visibilitychange', visibilityChanged);
+        };
+        sample();
     }
 
     stopUiLagMonitor() {
-        if (this._uiLagTimer) {
-            clearInterval(this._uiLagTimer);
-            this._uiLagTimer = null;
-        }
+        this._stopUiLagMonitor?.();
+        this._stopUiLagMonitor = null;
     }
 
     recordTaskTiming(workerId, chunksProcessed) {
         const workerState = this.workers.find(w => w.id === workerId);
-        const startedAt = workerState?.taskStartTime;
-        if (!startedAt) return;
+        const startedAt = workerState?.taskActiveStartedAt;
+        if (startedAt == null || !this.taskClockNow) return;
 
-        const elapsedMs = Date.now() - startedAt;
+        const elapsedMs = this.taskClockNow() - startedAt;
         const denom = Math.max(1, chunksProcessed || 1);
         const perChunkMs = elapsedMs / denom;
 
@@ -417,7 +432,7 @@ class CSPScanner {
     async maybeAutoTune() {
         if (!this.autoTune) return;
         if (!this.isScanning) return;
-        if (this.scanAborted) return;
+        if (this.scanAborted || this.isDocumentHidden()) return;
 
         const now = Date.now();
         if (now - this._lastTuneAt < 6000) return;
@@ -431,11 +446,10 @@ class CSPScanner {
         const uiLag = this._uiLagEwmaMs || 0;
         const hadErrors = this._recentErrors > 0;
         const hasBacklog = this.taskQueue && this.taskQueue.length > 0;
-        const isVisible = !this.isDocumentHidden();
 
         if (hadErrors || uiLag > 140) {
             desired = Math.max(1, desired - 1);
-        } else if (hasBacklog && isVisible) {
+        } else if (hasBacklog) {
             if (this.enabledWorkerCount < this.startupRampWorkerCount && uiLag < 100 && medianMs < 10000) {
                 desired = Math.min(this.startupRampWorkerCount, desired + 1);
                 emittedRampTelemetry = true;
@@ -1428,6 +1442,7 @@ class CSPScanner {
     }
 
     handleWorkerMessage(e) {
+        if (this.scanAborted) return;
         const msg = e.data;
 
         switch (msg.type) {
@@ -1628,11 +1643,6 @@ class CSPScanner {
         };
 
         this._scanFinished = false;
-        const scanPromise = new Promise((resolve, reject) => {
-            this._scanResolve = resolve;
-            this._scanReject = reject;
-        });
-
         const alignedStart = Math.floor(startHeight / this.chunkSize) * this.chunkSize;
         const expectedStarts = [];
         for (let h = alignedStart; h < endHeight; h += this.chunkSize) {
@@ -2695,17 +2705,28 @@ class CSPScanner {
             this._scanReject = reject;
         });
 
+        const [result] = await Promise.all([
+            scanPromise,
+            this.dispatchScan(startHeight, endHeight, this._scanGeneration),
+        ]);
+        return result;
+    }
+
+    async dispatchScan(startHeight, endHeight, generation) {
+        const cancelled = () => this.scanAborted || generation !== this._scanGeneration;
         const alignedStart = Math.floor(startHeight / this.chunkSize) * this.chunkSize;
         const alignedEnd = endHeight;
         const chunksNeeded = Math.ceil((alignedEnd - alignedStart) / this.chunkSize);
 
         // Read-through cache: if the entire range is already cached locally, dispatch from
         // disk and skip the network entirely. Any miss falls through to the normal fetch.
-        if (this.useBundleMode !== false && await this.tryDispatchFromCache(alignedStart, alignedEnd)) {
+        const dispatchedFromCache = this.useBundleMode !== false && await this.tryDispatchFromCache(alignedStart, alignedEnd);
+        if (cancelled()) return;
+        if (dispatchedFromCache) {
             for (let i = 0; i < this.enabledWorkerCount; i++) {
                 this.scheduleNextTask();
             }
-            return scanPromise;
+            return;
         }
 
         // Stream the full bundle only for true full rescans; keep dispatch open until post-bundle gap tasks are queued so the live tail isn't skipped.
@@ -2725,9 +2746,11 @@ class CSPScanner {
         if (useStreaming) {
 
             await this.initWorkers();
+            if (cancelled()) return;
 
             this.streamDispatchInProgress = true;
             const bundle = await this.streamCspBundle();
+            if (cancelled()) return;
             if (bundle && bundle.chunkCount > 0) {
                 this.cachedBundle = bundle;
             }
@@ -2826,7 +2849,6 @@ class CSPScanner {
             this.scheduleNextTask();
         }
 
-        return scanPromise;
     }
 
     // Scan a precise set of [startHeight, endHeight) runs (chunk-aligned), e.g. the exact
@@ -3017,12 +3039,12 @@ class CSPScanner {
         this.stopUiLagMonitor();
         this.stopTaskClock();
 
-        // Settle the scan promise on abort when nothing is in flight: scheduleNextTask
-        // (the normal finisher) only runs from worker results, and with pendingTasks===0
-        // there are none coming -- the caller's await would hang even after cancelling.
-        if (this.pendingTasks === 0) {
-            try { this.finishScan(); } catch (_) { }
-        }
+        // STOP may never deliver a task result, especially when destroy() terminates a busy worker.
+        // Reject immediately so cancelled work cannot hold the next restore or commit partial coverage.
+        this._scanFinished = true;
+        this._scanResolve = null;
+        this._scanReject?.(new Error('Scan cancelled or wallet deleted'));
+        this._scanReject = null;
 
         // LEAK FIX: the 30s watchdog interval's closure roots `this` (incl. the full cachedBundle,
         // ~271MB). It was only cleared in finishScan(), which never runs for a cancelled/crashed

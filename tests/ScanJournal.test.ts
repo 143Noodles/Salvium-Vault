@@ -26,6 +26,7 @@ import {
   clearChunkRescanFlag,
   getCheckpoint,
   getIncompleteJournal,
+  getFullRestoreJournalPlan,
   recordScanError,
   saveBalanceCheckpoint,
   saveCheckpointMetadata,
@@ -432,6 +433,20 @@ describe('ScanJournal', () => {
   // ============================================================================
   // Journal Entry Creation Tests
   // ============================================================================
+  it('reuses only entire proven chunks from the requested restore session', async () => {
+    const address = 'restore-session-coverage';
+    const first = await startScanJournal('first-owner', address, 1, 6500, 'restore-a');
+    await startScanJournal('second-owner', address, 0, 7000, 'restore-b');
+    expect((await getIncompleteJournal(address, 'restore-a'))?.scanId).toBe(first.scanId);
+    expect(await getIncompleteJournal(address, 'restore-c')).toBeNull();
+    const plan = getFullRestoreJournalPlan({
+      ...first, scannedChunks: [0, 1000, 2000, 3000, 4000, 5000, 6000],
+      matchedChunks: [1000, 6000], needsRescanChunks: [3000], inProgressChunks: [5000],
+    });
+    expect(plan?.scannedChunks).toEqual([1000, 2000, 4000]);
+    expect(plan?.matchedChunks).toEqual([1000]);
+  });
+
   describe('startScanJournal', () => {
     it('should create a new journal entry with correct fields', async () => {
       const scanId = 'scan_test_123';

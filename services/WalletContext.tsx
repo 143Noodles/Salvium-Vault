@@ -1690,6 +1690,8 @@ const getDeviceMemoryBucket = (): string => {
 
     const invalidateInFlightScanState = useCallback(() => {
         scanVersionRef.current += 1;
+        // A reset replaces the wallet. Requests queued for its old instance cannot own the new one.
+        scanCoordinatorRef.current = { serial: scanCoordinatorRef.current.serial + 1 };
         scanInProgressRef.current = false;
         lastScanTimeRef.current = 0;
         preferredScanStartHeightRef.current = undefined;
@@ -3819,23 +3821,16 @@ const getDeviceMemoryBucket = (): string => {
             }
             if (!forceCleanRestoreScanRef.current && wallet.address) {
                 try {
-                    const { getIncompleteJournal } = await import('./ScanJournal');
+                    const { getIncompleteJournal, getFullRestoreJournalPlan } = await import('./ScanJournal');
                     const incompleteJournal = await getIncompleteJournal(wallet.address);
-                    const notDone = new Set<number>([
-                        ...((incompleteJournal?.inProgressChunks || []) as number[]),
-                        ...((incompleteJournal?.needsRescanChunks || []) as number[]),
-                    ]);
-                    const scannedChunks = ((incompleteJournal?.scannedChunks || []) as number[])
-                        .filter((h) => Number.isFinite(h) && !notDone.has(h));
-                    const matchedChunks = ((incompleteJournal?.matchedChunks || []) as number[])
-                        .filter((h) => Number.isFinite(h));
-                    if (incompleteJournal && scannedChunks.length >= 20) {
-                        cspScanService.setJournalResumePlan({ walletAddress: wallet.address, scannedChunks, matchedChunks });
+                    const plan = getFullRestoreJournalPlan(incompleteJournal);
+                    if (incompleteJournal && plan && plan.scannedChunks.length >= 20) {
+                        cspScanService.setJournalResumePlan(plan);
                         reportClientEvent('scan.journal_resume_planned', {
                             level: 'info',
                             context: {
-                                scannedChunkCount: scannedChunks.length,
-                                matchedChunkCount: matchedChunks.length,
+                                scannedChunkCount: plan.scannedChunks.length,
+                                matchedChunkCount: plan.matchedChunks.length,
                                 journalStartHeight: incompleteJournal.startHeight || 0,
                                 journalTargetEnd: incompleteJournal.targetEndHeight || 0,
                             },
@@ -5320,6 +5315,9 @@ const getDeviceMemoryBucket = (): string => {
                 if (i < 2) await new Promise(r => setTimeout(r, 1000 * Math.pow(2, i)));
             }
 
+            if (scanVersionRef.current !== currentScanVersion) {
+                return { terminalState: 'cancelled', reason: 'stale scan version' };
+            }
             if (!networkHeight || networkHeight < 1) {
                 scanInProgressRef.current = false;
                 setIsScanning(false);
@@ -5942,6 +5940,9 @@ const getDeviceMemoryBucket = (): string => {
                 forceReturnedTransferScan = false;
             }
 
+            if (scanVersionRef.current !== currentScanVersion) {
+                return { terminalState: 'cancelled', reason: 'stale scan version' };
+            }
             if (isResettingRef.current || scanRequestsSuspendedRef.current) {
                 debugLog('[WalletContext] executeScan aborted before scanner start because wallet reset/rescan began', {
                     reason: request?.reason,
@@ -6082,9 +6083,13 @@ const getDeviceMemoryBucket = (): string => {
                     }
                 },
                 forceReturnedTransferScan,
-                scanSubaddressCountHint
+                scanSubaddressCountHint,
+                request?.sessionType === 'restore-full-rescan' ? request.sessionId : undefined
             );
 
+            if (scanVersionRef.current !== currentScanVersion) {
+                return { terminalState: 'cancelled', reason: 'stale scan version' };
+            }
             // Server-proven scan coverage: when the live tail chunk lagged the daemon
             // tip, networkHeight overstates what was scanned. Persisting it would skip
             // the gap forever (the scan ingest floor drops those matches on every later
@@ -7357,6 +7362,9 @@ const getDeviceMemoryBucket = (): string => {
             };
 
         } catch (e) {
+            if (scanVersionRef.current !== currentScanVersion) {
+                return { terminalState: 'cancelled', reason: 'stale scan version' };
+            }
             const errorMessage = e instanceof Error ? e.message : String(e || '');
             // (Removed: the stoppedByVisibilityPause classification. Its gating ref
             // restoreVisibilityPauseScanVersionRef was never written with a live scan version,
@@ -9211,21 +9219,10 @@ const getDeviceMemoryBucket = (): string => {
                     });
 
                     if (resumeRestoreSession && activeRestoreSession) {
-                        const restoreSessionFromHeight = activeRestoreSession.fromHeight ?? 0;
-                        const restoreResumeFromHeight = decision.isBehind
-                            ? (
-                                restoreSessionFromHeight === 0 && (nativeSyncStatus.walletHeight || 0) > 0
-                                    ? nativeSyncStatus.walletHeight || 0
-                                    : restoreSessionFromHeight
-                            )
-                            : undefined;
                         void requestScanStart({
-                            // Behind: resume from the session start unless the native wallet
-                            // already advanced past a stale zero-height restore.
-                            // At tip: pass undefined so executeScan's incremental plan reaches the
-                            // already-at-tip early exit and finalizes/closes the latched session
-                            // instead of re-running a full restore scan.
-                            fromHeight: restoreResumeFromHeight,
+                            // A newly restored native wallet reports height 1 before scanning a block.
+                            // Keep the requested floor so a genesis restore retains its coverage proof.
+                            fromHeight: decision.isBehind ? activeRestoreSession.fromHeight ?? 0 : undefined,
                             reason: 'watchdog-restore-resume',
                             sessionType: 'restore-full-rescan',
                             sessionId: activeRestoreSession.id,

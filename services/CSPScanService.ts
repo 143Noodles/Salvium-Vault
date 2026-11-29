@@ -20,6 +20,7 @@ import {
   cleanupOldJournals,
   getCheckpoint,
   getIncompleteJournal,
+  getFullRestoreJournalPlan,
   markChunksInProgress,
   markChunksCompleted,
   recordChunksNeedRescan,
@@ -79,7 +80,7 @@ export const SUBADDRESS_OWNERSHIP_CACHE_VERSION = '8.2.22-v113c-dual-wasm-202607
 // CSPScanner.js changes independently of the WASM asset. Pin the script URL to
 // its exact bytes so a long-lived wallet cannot reuse an immutable pre-hardening
 // scanner from a prior deploy and silently fall back to blob workers.
-export const CSP_SCANNER_SCRIPT_SHA256 = 'f8656e0b1f56e41214b46825a0d2beb13d6c95d322e196f5592e1de845241f37';
+export const CSP_SCANNER_SCRIPT_SHA256 = 'bf3ea765c6f8235e006f9bd79d5aecff4ef43f0fd3a8bf67a02fffaf1cfc6174';
 
 interface CachedSubaddressOwnership {
   walletKey: string;
@@ -1593,7 +1594,8 @@ class CSPScanService {
     isIncremental: boolean = false,
     onBackgroundComplete?: (result: { outputsFound: number; message: string; needsRescan: boolean }) => void,
     forceReturnedTransferScan: boolean = false,
-    preferredSubaddressCount?: number
+    preferredSubaddressCount?: number,
+    restoreSessionId?: string
   ): Promise<ScanResult> {
     let stallReject: ((e: Error) => void) | null = null;
     const stallPromise = new Promise<ScanResult>((_, reject) => {
@@ -1602,7 +1604,7 @@ class CSPScanService {
     });
     try {
       return await Promise.race([
-        this.startScanInner(startHeight, endHeight, onProgress, onMatch, cachedKeyImagesCsv, isIncremental, onBackgroundComplete, forceReturnedTransferScan, preferredSubaddressCount),
+        this.startScanInner(startHeight, endHeight, onProgress, onMatch, cachedKeyImagesCsv, isIncremental, onBackgroundComplete, forceReturnedTransferScan, preferredSubaddressCount, restoreSessionId),
         stallPromise,
       ]);
     } finally {
@@ -1634,7 +1636,8 @@ class CSPScanService {
     isIncremental: boolean = false,
     onBackgroundComplete?: (result: { outputsFound: number; message: string; needsRescan: boolean }) => void,
     forceReturnedTransferScan: boolean = false,
-    preferredSubaddressCount?: number
+    preferredSubaddressCount?: number,
+    restoreSessionId?: string
   ): Promise<ScanResult> {
     if (this.isScanning) {
       return { success: false, matches: [], matchCount: 0, blocksScanned: 0, blocksPerSecond: 0, error: 'Scan already in progress', keyImagesCsv: '' };
@@ -1682,9 +1685,26 @@ class CSPScanService {
     // Phase 1 scans EXACTLY these chunks (not the contiguous range), and completion validation
     // checks only these chunks. Cleared immediately so it can't leak into a later scan.
     let journalSeededCoverageBlocks = 0;
-    if (this.journalResumePlan && startHeight === 0 && !isIncremental && endHeight > 0) {
-      const plan = this.journalResumePlan;
+    let plan = this.journalResumePlan;
+    let resumeLiveSession = false;
+    if (startHeight === 0 && !isIncremental && endHeight > 0) {
       this.journalResumePlan = null;
+      if (!plan && restoreSessionId) {
+        // The live wallet already owns its native state. Re-match every positive chunk;
+        // only fully covered, unmatched chunks from this restore can be skipped.
+        try {
+          const { walletService } = await import('./WalletService');
+          const address = walletService.getAddress();
+          if (address) {
+            plan = getFullRestoreJournalPlan(await getIncompleteJournal(address, restoreSessionId));
+            resumeLiveSession = !!plan;
+          }
+        } catch (error) {
+          debugWarn('[CSPScanService] Restore journal unavailable; scanning from the requested floor', error);
+        }
+      }
+    }
+    if (plan && plan.scannedChunks.length && startHeight === 0 && !isIncremental && endHeight > 0) {
       // The plan is wallet-bound: a reset + restore of a DIFFERENT seed must never
       // consume it (its skip-list would hide chunks never scanned for that wallet).
       let planAddressOk = false;
@@ -1707,7 +1727,7 @@ class CSPScanService {
       let checkpointIngested = new Set<number>();
       try {
         const { loadRestoreCheckpoint } = await import('./restoreCheckpoint');
-        const checkpoint = await loadRestoreCheckpoint(plan.walletAddress);
+        const checkpoint = resumeLiveSession ? null : await loadRestoreCheckpoint(plan.walletAddress);
         if (checkpoint && checkpoint.ingestedChunks.length > 0) {
           const { walletService } = await import('./WalletService');
           const imported = await walletService.importWalletCache(checkpoint.cacheHex, 1);
@@ -1797,7 +1817,8 @@ class CSPScanService {
           scanId,
           walletAddressForJournal,
           startHeight,
-          endHeight
+          endHeight,
+          restoreSessionId
         );
 
         const seedCoverage = resumeSeedCoverage;
@@ -2033,7 +2054,9 @@ class CSPScanService {
       phaseKey: 'preparing'
     });
 
-    let precomputeStartedAt = performance.now();
+    const ua = navigator.userAgent || '';
+    const isAndroid = /Android/i.test(ua);
+    const precomputeStartedAt = performance.now();
     let precomputeKeepaliveTick = 0;
     let precomputeKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
     try {
@@ -2114,8 +2137,6 @@ class CSPScanService {
       return { success: false, matches: [], matchCount: 0, blocksScanned: 0, blocksPerSecond: 0, error: 'Invalid view secret key', keyImagesCsv: '' };
     }
 
-    const ua = navigator.userAgent || '';
-    const isAndroid = /Android/i.test(ua);
     const useBundle = shouldUseBundle(isAndroid);
     const maxWorkerCount = isIncremental ? Math.max(1, Math.floor(getOptimalWorkerCount() / 2)) : getOptimalWorkerCount();
     const deviceMemory = Number((navigator as any).deviceMemory);
@@ -3977,6 +3998,9 @@ class CSPScanService {
         keyImagesCsv: finalKeyImagesCsv
       };
     } catch (error) {
+      if ((this.isCancelled || !scanIsCurrent()) && (error as Error)?.message === 'Scan cancelled or wallet deleted') {
+        return { success: false, matches: [], matchCount: 0, blocksScanned: 0, blocksPerSecond: 0, error: (error as Error).message, keyImagesCsv: '' };
+      }
       emitScanTelemetry('scan.failed', {
         status: 'failed',
         phase: this.activePhase || 'unknown',

@@ -14,6 +14,7 @@ const CHECKPOINT_CHUNK_THRESHOLD = 25;
 
 export interface ScanJournalEntry {
   scanId: string;
+  restoreSessionId?: string;
   walletAddress: string;
   startHeight: number;
   targetEndHeight: number;
@@ -208,7 +209,8 @@ export async function startScanJournal(
   scanId: string,
   walletAddress: string,
   startHeight: number,
-  targetEndHeight: number
+  targetEndHeight: number,
+  restoreSessionId?: string
 ): Promise<ScanJournalEntry> {
   reportTaskEvent('started', 'scan.journal', 'start', 'ScanJournal', {
     scanRangeBlocks: Math.max(0, targetEndHeight - startHeight),
@@ -217,6 +219,7 @@ export async function startScanJournal(
 
   const entry: ScanJournalEntry = {
     scanId,
+    ...(restoreSessionId ? { restoreSessionId } : {}),
     walletAddress,
     startHeight,
     targetEndHeight,
@@ -604,7 +607,20 @@ export async function completeScanJournal(
   });
 }
 
-export async function getIncompleteJournal(walletAddress: string): Promise<ScanJournalEntry | null> {
+// A scan may start or stop inside a chunk. Its journal cannot establish ownership
+// for the unexamined portion when a later restore asks for the entire chain.
+export function getFullRestoreJournalPlan(journal: ScanJournalEntry | null) {
+  if (!journal || !Array.isArray(journal.scannedChunks) || !Array.isArray(journal.matchedChunks)) return null;
+  const unfinished = new Set([...(journal.inProgressChunks || []), ...(journal.needsRescanChunks || [])]);
+  const matched = new Set(journal.matchedChunks);
+  const scannedChunks = [...new Set(journal.scannedChunks)].filter(height =>
+    Number.isSafeInteger(height) && height >= 0 && height % 1000 === 0 &&
+    height >= journal.startHeight && height + 1000 <= journal.targetEndHeight && !unfinished.has(height)
+  );
+  return { walletAddress: journal.walletAddress, scannedChunks, matchedChunks: scannedChunks.filter(height => matched.has(height)) };
+}
+
+export async function getIncompleteJournal(walletAddress: string, restoreSessionId?: string): Promise<ScanJournalEntry | null> {
   const tx = await openJournalTransaction(JOURNAL_STORE, 'readonly');
 
   return new Promise((resolve, reject) => {
@@ -617,7 +633,7 @@ export async function getIncompleteJournal(walletAddress: string): Promise<ScanJ
       const entries = request.result as ScanJournalEntry[];
 
       const incomplete = entries
-        .filter(e => e.phase !== 'complete')
+        .filter(e => e.phase !== 'complete' && (!restoreSessionId || e.restoreSessionId === restoreSessionId))
         .sort((a, b) => b.lastUpdateTimestamp - a.lastUpdateTimestamp);
 
       resolve(incomplete.length > 0 ? incomplete[0] : null);

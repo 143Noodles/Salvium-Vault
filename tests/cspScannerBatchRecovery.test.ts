@@ -43,6 +43,22 @@ afterEach(() => {
 });
 
 describe('CSPScanner batch recovery', () => {
+  it('settles an active scan when a reset destroys workers before they can reply', async () => {
+    vi.useFakeTimers();
+    const { scanner } = loadScanner();
+    scanner.autoTune = false;
+    scanner.useBundleMode = false;
+    const worker = { postMessage: vi.fn(), terminate: vi.fn() };
+    scanner.workers = [{ id: 0, ready: true, busy: false, enabled: true, worker }];
+    scanner.onComplete = vi.fn();
+    const pending = scanner.scan(0, 6000);
+    expect(worker.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'SCAN_CSP_BATCH' }));
+    scanner.destroy();
+    await expect(pending).rejects.toThrow('Scan cancelled or wallet deleted');
+    expect(scanner.onComplete).not.toHaveBeenCalled();
+    expect(worker.terminate).toHaveBeenCalledOnce();
+  });
+
   it('reports scheduled chunk progress for a one-block catch-up without exceeding 100%', () => {
     const { scanner } = loadScanner();
     const progress: number[] = [];

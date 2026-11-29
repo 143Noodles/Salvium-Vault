@@ -120,6 +120,40 @@ describe('CSPScanner worker init watchdog', () => {
     stop();
   });
 
+  it('measures frame lag and worker throughput only while the phone is active', () => {
+    vi.useFakeTimers();
+    let pendingFrame: (() => void) | null = null;
+    const requestFrame = vi.fn((callback: () => void) => { pendingFrame = callback; return 1; });
+    const cancelFrame = vi.fn(() => { pendingFrame = null; });
+    const { scanner, advance, setVisibility } = loadScannerContext({
+      setInterval, clearInterval, requestAnimationFrame: requestFrame, cancelAnimationFrame: cancelFrame,
+    });
+    const scan = scanner as AutoTuneScanner & {
+      startTaskClock(): void; stopTaskClock(): void;
+      startUiLagMonitor(): void; stopUiLagMonitor(): void;
+      recordTaskTiming(id: number, chunks: number): void;
+      workers: Array<{id: number; taskActiveStartedAt: number}>;
+    };
+    scan.startTaskClock();
+    scan.startUiLagMonitor();
+    scan.workers = [{ id: 0, taskActiveStartedAt: 0 }];
+    advance(2000);
+    expect(requestFrame).toHaveBeenCalledTimes(1);
+    setVisibility('hidden');
+    advance(43 * 60000);
+    expect(pendingFrame).toBeNull();
+    expect(requestFrame).toHaveBeenCalledTimes(1);
+    setVisibility('visible');
+    advance(16);
+    expect(pendingFrame).toBeTypeOf('function');
+    pendingFrame!();
+    scan.recordTaskTiming(0, 2);
+    expect(scan._uiLagEwmaMs).toBe(16);
+    expect(scan._perChunkMsSamples).toEqual([1008]);
+    scan.stopUiLagMonitor();
+    scan.stopTaskClock();
+  });
+
   it('sends the WASM payload proactively when the boot NEED_WASM signal is missed', async () => {
     vi.useFakeTimers();
 
