@@ -480,20 +480,12 @@ function getCurrentWalletNetwork(): WalletStorageNetwork {
     return normalizeWalletStorageNetwork(walletService.getNetwork());
 }
 
-function getCurrentWalletStorageKey(): string {
-    return getWalletStorageKey(getCurrentWalletNetwork());
-}
-
 function getCurrentWalletCreatedKey(): string {
     return getWalletCreatedKey(getCurrentWalletNetwork());
 }
 
 function getCurrentWalletTempKey(): string {
     return getWalletTempKey(getCurrentWalletNetwork());
-}
-
-function getCurrentWalletBackupKey(): string {
-    return getWalletBackupKey(getCurrentWalletNetwork());
 }
 
 function getCurrentTabLockKey(): string {
@@ -715,40 +707,24 @@ function safeWriteWallet(wallet: any): boolean {
         };
         const walletJson = JSON.stringify(walletWithNetwork);
 
-        localStorage.setItem(tempKey, walletJson);
-
-        const tempRead = localStorage.getItem(tempKey);
-        if (!tempRead) return false;
-
-        const verified = JSON.parse(tempRead);
-        if (verified.address !== walletWithNetwork.address) {
-            localStorage.removeItem(tempKey);
-            return false;
-        }
-
+        // setItem replaces a single value atomically. Staging another complete
+        // copy here can exhaust quota before the primary record is even touched.
         const currentData = localStorage.getItem(storageKey);
-        if (currentData) {
+        if (currentData && currentData !== walletJson) {
             localStorage.setItem(backupKey, currentData);
         }
-
         localStorage.setItem(storageKey, walletJson);
-        localStorage.removeItem(tempKey);
-
-        if (currentNetwork === 'mainnet') {
-            localStorage.setItem(LEGACY_WALLET_STORAGE_KEY, walletJson);
+        try {
+            localStorage.removeItem(tempKey);
+            if (currentNetwork === 'mainnet') {
+                localStorage.setItem(LEGACY_WALLET_STORAGE_KEY, walletJson);
+            }
+        } catch {
+            // The primary write already committed. Legacy mirroring is best effort.
         }
-
         return true;
     } catch {
-        try {
-            const backup = localStorage.getItem(getCurrentWalletBackupKey());
-            if (backup) {
-                const backupParsed = JSON.parse(backup);
-                if (backupParsed.address) {
-                    localStorage.setItem(getCurrentWalletStorageKey(), backup);
-                }
-            }
-        } catch { }
+        // A failed atomic write leaves the current primary intact.
         return false;
     }
 }
@@ -773,15 +749,19 @@ function safeReadWallet(): any | null {
                     network: resolveWalletStorageNetworkForRecord(parsed.network, parsed.address) || currentNetwork
                 };
 
-                if (candidateKey === tempKey) {
-                    localStorage.setItem(storageKey, JSON.stringify(trustedWallet));
-                    localStorage.removeItem(tempKey);
-                } else if (candidateKey !== storageKey || parsed.network !== trustedWallet.network) {
-                    localStorage.setItem(storageKey, JSON.stringify(trustedWallet));
-                }
+                try {
+                    if (candidateKey === tempKey) {
+                        localStorage.setItem(storageKey, JSON.stringify(trustedWallet));
+                        localStorage.removeItem(tempKey);
+                    } else if (candidateKey !== storageKey || parsed.network !== trustedWallet.network) {
+                        localStorage.setItem(storageKey, JSON.stringify(trustedWallet));
+                    }
 
-                if (trustedWallet.network === 'mainnet') {
-                    localStorage.setItem(LEGACY_WALLET_STORAGE_KEY, JSON.stringify(trustedWallet));
+                    if (trustedWallet.network === 'mainnet') {
+                        localStorage.setItem(LEGACY_WALLET_STORAGE_KEY, JSON.stringify(trustedWallet));
+                    }
+                } catch {
+                    // Returning a readable wallet must not depend on a migration write.
                 }
 
                 return trustedWallet;
@@ -3325,6 +3305,9 @@ const getDeviceMemoryBucket = (): string => {
         markStoredWalletCreated();
 
         const isRestoreSessionKickoff = options?.scanSessionType === 'restore-full-rescan';
+        // This is a new native wallet reconstructed from the seed. A rejection
+        // attached to the previous, imported instance does not describe it.
+        importedOutputOwnershipFailureRef.current = null;
 
         sessionSeedRef.current = mnemonic;
         preferredScanStartHeightRef.current = restoreHeight;
@@ -3669,7 +3652,13 @@ const getDeviceMemoryBucket = (): string => {
         isResettingRef.current = false;
         sessionPasswordRef.current = password;
 
-        if (!isVaultRestore && isWalletReady && walletService.isReady() && walletService.hasWallet()) {
+        if (!isVaultRestore && walletService.isReady() && walletService.hasWallet() && (
+            isWalletReady || (
+                isRestoreScanSessionActive() &&
+                scanInProgressRef.current &&
+                wallet.address && walletService.getAddress() === wallet.address
+            )
+        )) {
             // Authentication does not end the scanner's ownership of this session.
             // Keep progress and the single-flight guard when a warm unlock joins it.
             const scanActive = scanInProgressRef.current || cspScanService.isScanningInProgress();
@@ -3706,6 +3695,7 @@ const getDeviceMemoryBucket = (): string => {
             const txs = idbTxs ? JSON.parse(idbTxs) : (wallet.cachedTransactions || []);
             const history = idbHistory ? JSON.parse(idbHistory) : (wallet.cachedWalletHistory || []);
 
+            wallet.cachedTransactions = txs;
             if (txs.length > 0) setTransactions(txs);
             if (history.length > 0 && txs.length === 0) {
                 hydratedWalletHistoryFromCacheRef.current = true;
@@ -4074,11 +4064,26 @@ const getDeviceMemoryBucket = (): string => {
         // from the native cache export so an IndexedDB failure cannot resurrect a
         // stale visible balance on the next launch.
         try {
+            const cacheAddress = restoredAddress || wallet.address;
+            const beforeMigration = safeReadWallet();
+            if (beforeMigration?.address === cacheAddress) {
+                // Scan commits own the complete history (including outgoing legs).
+                // Only seed a missing index here. A partial native mirror on unlock
+                // must not replace a more complete history already in IndexedDB.
+                const txKey = `wallet_txs_${cacheAddress}`;
+                const history = correctedTransactions.length ? correctedTransactions : beforeMigration.cachedTransactions;
+                if (history?.length && !(await loadFromIndexedDB(txKey))) {
+                    const txSave = await saveToIndexedDB(txKey, JSON.stringify(history));
+                    if (!txSave.success) {
+                        throw new Error(txSave.message || 'Could not persist corrected wallet transactions');
+                    }
+                }
+            }
             const storedWallet = safeReadWallet();
-            if (storedWallet && storedWallet.address === (restoredAddress || wallet.address)) {
+            if (storedWallet && storedWallet.address === cacheAddress) {
                 storedWallet.cachedBalance = correctedBalance;
                 storedWallet.cachedBalanceVersion = BASE_ASSET_CACHED_BALANCE_VERSION;
-                storedWallet.cachedTransactions = correctedTransactions;
+                delete storedWallet.cachedTransactions;
                 if (correctedSubaddresses.length > 0) {
                     storedWallet.cachedSubaddresses = correctedSubaddresses;
                 }
@@ -4293,8 +4298,11 @@ const getDeviceMemoryBucket = (): string => {
 
         const restoredAddress = walletService.getAddress();
         if (restoredAddress) {
+            // The in-memory wallet also carries history loaded from IndexedDB.
+            // Update the stored record without copying that history into localStorage.
+            const storedRecord = safeReadWallet();
             const repairedWallet: EncryptedWallet = {
-                ...wallet,
+                ...(storedRecord?.address === wallet.address ? storedRecord : wallet),
                 address: restoredAddress,
                 network: getCurrentWalletNetwork(),
                 height: finalRestoreHeight
@@ -4428,6 +4436,22 @@ const getDeviceMemoryBucket = (): string => {
                         }
                     }
                 }
+            }
+
+            // Reopening a user-requested rescan may recover the previous durable
+            // snapshot. If that snapshot fails verification, resume the clean
+            // seed path instead of scanning the rejected instance repeatedly.
+            const pendingRescan = activeScanSessionRef.current;
+            if (outputOwnershipRevalidationFailure && pendingRescan?.source === 'rescanWallet' &&
+                pendingRescan.fromHeight === 0 && restoredAddress === wallet.address) {
+                await restoreWalletFromSeedAuthoritative({
+                    mnemonic,
+                    existingWallet: wallet,
+                    restoreHeight: 0,
+                    hasReturnedTransfers: true,
+                    source: 'rescanWallet',
+                });
+                return;
             }
 
             // Cache-loss repair, no rescan. A durable cache can deserialise cleanly and
@@ -6841,7 +6865,9 @@ const getDeviceMemoryBucket = (): string => {
                         });
                     }
 
-                    safeWriteWallet(walletForStorage);
+                    if (!safeWriteWallet(walletForStorage)) {
+                        throw new Error('Could not persist wallet scan metadata');
+                    }
                     scanCommitResult = {
                         terminalState: shouldPersistScanState ? 'success' : 'repair_required',
                         committed: shouldPersistScanState,
@@ -8293,7 +8319,8 @@ const getDeviceMemoryBucket = (): string => {
                             void requestScanStart(nextRequest);
                         }, 0);
                     } else if (
-                        (outcomeTerminalState === 'failed' || outcomeTerminalState === 'repair_required') &&
+                        (outcomeTerminalState === 'failed' ||
+                            (outcomeTerminalState === 'repair_required' && !importedOutputOwnershipFailureRef.current)) &&
                         !isResettingRef.current &&
                         !scanRequestsSuspendedRef.current &&
                         !scanFailureRetryRef.current.timer

@@ -1,6 +1,6 @@
 import { auditReturnHeight } from '../utils/auditReturnHeight';
 import { spentIndexCoverageHeight } from '../utils/scanPolicy';
-import { createActiveClock } from '../utils/activeTime';
+import { createActiveClock, setActiveTimeout } from '../utils/activeTime';
 import { isBundledNativeRuntime, BUNDLED_API_BASE } from '../utils/bundledRuntime';
 import { debugLog, debugWarn } from '../utils/debug';
 // Type-only; '@/' (tsconfig paths + vite alias) keeps this resolvable from every
@@ -668,7 +668,7 @@ function fetchWithTimeout(url: string, options: RequestInit, timeoutMs: number =
         },
       });
     }
-    const timeout = setTimeout(() => {
+    const onTimeout = () => {
       timedOut = true;
       controller.abort();
       reportClientEvent('scan.fetch_failed', {
@@ -683,11 +683,19 @@ function fetchWithTimeout(url: string, options: RequestInit, timeoutMs: number =
         },
       });
       reject(new Error(`Request timeout after ${timeoutMs}ms`));
-    }, timeoutMs);
+    };
+    // Browsers can suspend a hidden restore while its requests are queued.
+    // Preserve the spent-page deadline for time when the page can make progress.
+    const cancelTimeout = endpoint.endsWith('/get-spent-index.bin') || endpoint.endsWith('/get-spent-index')
+      ? setActiveTimeout(onTimeout, timeoutMs)
+      : (() => {
+          const timer = setTimeout(onTimeout, timeoutMs);
+          return () => clearTimeout(timer);
+        })();
 
     fetch(url, { ...options, signal: controller.signal })
       .then(response => {
-        clearTimeout(timeout);
+        cancelTimeout();
         if (shouldReportFetchLifecycle(endpoint)) {
           reportClientEvent('scan.fetch_response_headers', {
             level: response.ok ? 'info' : 'warn',
@@ -702,7 +710,7 @@ function fetchWithTimeout(url: string, options: RequestInit, timeoutMs: number =
         resolve(response);
       })
       .catch(err => {
-        clearTimeout(timeout);
+        cancelTimeout();
         if (!timedOut && shouldReportFetchLifecycle(endpoint)) {
           const reason = err?.message || String(err);
           reportClientEvent('scan.fetch_failed', {
@@ -3116,22 +3124,16 @@ class CSPScanService {
 	      // ENGINE CALL (worker cutover): direct method access on the engine is undefined --
 	      // the old typeof-function guard probing the handle directly silently
 	      // DISABLED THE ENTIRE SPENT PASS in browser sessions. Engine calls only.
-	      let refreshedKeyImagesCsv = '';
-	      let keyImagesCallError = '';
-	      try {
-	        refreshedKeyImagesCsv = (await phase3Wallet.call('get_key_images_csv')) || '';
-	      } catch (kiErr: any) {
-	        keyImagesCallError = String(kiErr?.message || kiErr).slice(0, 120);
-	        refreshedKeyImagesCsv = '';
-	      }
-	      {
-	        if (refreshedKeyImagesCsv.length < 64) {
-	          // No key images => no owned outputs => no spend can exist: spent coverage is
-	          // VACUOUSLY complete. Claim it explicitly (the default is fail-closed).
-	          spentIndexEndForProof = endHeight;
-	        }
-	        if (refreshedKeyImagesCsv.length >= 64) {
-          const keyImagesList = refreshedKeyImagesCsv.split(',').filter(Boolean);
+      const refreshedKeyImagesCsv = await phase3Wallet.call('get_key_images_csv');
+      if (typeof refreshedKeyImagesCsv !== 'string') throw new Error('Missing wallet key-image list');
+      {
+        if (refreshedKeyImagesCsv === '') {
+          spentIndexEndForProof = endHeight;
+        } else {
+          const keyImagesList = refreshedKeyImagesCsv.split(',');
+          if (keyImagesList.some(ki => !/^[0-9a-f]{64}$/i.test(ki))) {
+            throw new Error('Invalid wallet key-image list');
+          }
 
           const ourKeyImages = new Set(keyImagesList);
           const ourKeyImagePrefixes = buildKeyImagePrefixMap(keyImagesList);

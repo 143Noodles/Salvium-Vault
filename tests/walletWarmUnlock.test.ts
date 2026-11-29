@@ -54,6 +54,18 @@ describe('warm unlock during incremental sync', () => {
     expect(s.context.setIsScanning).not.toHaveBeenCalled();
     expect(s.context.setTimeout).not.toHaveBeenCalled();
   });
+  it('rejoins a live seed rescan before its first balance is ready', async () => {
+    const s = session(false, true);
+    s.context.isWalletReady = false;
+    s.context.isRestoreScanSessionActive = () => true;
+    s.context.safeReadWallet = () => ({ address: 'test-wallet', iterations: 100000 });
+    s.context.walletService.getAddress = () => 'test-wallet';
+    s.lock();
+    expect(await s.unlock('test-only-password')).toBe(true);
+    expect(s.context.scanInProgressRef.current).toBe(true);
+    expect(s.context.setTimeout).not.toHaveBeenCalled();
+    expect(s.display().isReady).toBe(false);
+  });
   it('preserves a real integrity failure across lock and warm unlock', async () => {
     const s = session(false, true);
     s.lock(); await s.unlock('test-only-password');
