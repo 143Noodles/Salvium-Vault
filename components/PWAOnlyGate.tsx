@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { isMobile, isIOS, isIPad13, isTablet } from 'react-device-detect';
 import { Download, Share, PlusSquare, Copy, Check } from 'lucide-react';
 import { Button } from './UIComponents';
+import salLogo from '../assets/img/salvium.png';
 import { isNativePlatform } from '../utils/runtime';
 import { reportTaskEvent, startTaskTelemetry } from '../utils/clientTelemetry';
 
@@ -231,7 +232,7 @@ const PWAOnlyGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 
             <div className="relative z-10 flex flex-col items-center max-w-md w-full animate-fade-in">
                 <img
-                    src="/assets/img/salvium.png"
+                    src={salLogo}
                     alt="Salvium Vault"
                     className="w-20 h-20 mb-6 drop-shadow-[0_0_15px_rgba(99,102,241,0.5)]"
                 />

@@ -3,6 +3,8 @@ import { isBundledNativeRuntime } from './utils/bundledRuntime';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { walletService } from './services/WalletService';
+import { buildStrictExecutablePolicy } from './utils/cspPolicy.cjs';
 import '@fontsource/inter/300.css';
 import '@fontsource/inter/400.css';
 import '@fontsource/inter/500.css';
@@ -16,6 +18,7 @@ import './index.css';
 import {
   buildVaultModeCookie,
   getDefaultVaultModeForHostname,
+  getOnboardingModeFromUrl,
   getVaultModeFromCookie,
   isTestVaultHostname,
 } from './utils/vaultNetwork';
@@ -455,12 +458,23 @@ const attemptStrictCspReadiness = async (source: string): Promise<void> => {
     if (!result?.ok || result.generation !== runtime.generation) {
       throw new Error('readiness acknowledgement mismatch');
     }
+    // A policy-only upgrade can arrive while a user is entering a seed or running a restore.
+    // Tighten this document immediately and keep the wallet alive. The HttpOnly readiness
+    // cookie applies the same strict policy to subsequent worker and document responses.
+    const preserveWallet = getOnboardingModeFromUrl(window.location.href) !== 'initial' || walletService.hasWallet();
+    if (preserveWallet) {
+      const policy = document.createElement('meta');
+      policy.httpEquiv = 'Content-Security-Policy';
+      policy.content = buildStrictExecutablePolicy(document.querySelector<HTMLScriptElement>('script[nonce]')?.nonce);
+      document.head.appendChild(policy);
+    }
+    cspReadinessSettled = true;
     try { window.sessionStorage.setItem('salvium_csp_readiness_reload', marker); } catch {}
     reportClientEvent('frontend.csp_strict_enabled', {
       level: 'info',
-      context: { source, reason: 'all_scope_clients_eval_free' },
+      context: { source, reason: preserveWallet ? 'active_document_hardened' : 'all_scope_clients_eval_free' },
     });
-    window.location.reload();
+    if (!preserveWallet) window.location.reload();
   } catch (error) {
     reportClientEvent('frontend.csp_readiness_deferred', {
       level: 'warn',
@@ -693,7 +707,7 @@ const watchInstallingServiceWorker = (
 (window as any).__swStatus = swStatus;
 
 // Register service worker for offline support
-if (!isNativePlatform() && 'serviceWorker' in navigator) {
+if (!isBundledNativeRuntime() && !isNativePlatform() && 'serviceWorker' in navigator) {
   const host = window.location.hostname;
   const isTestVaultHost = isTestVaultHostname(host);
 
@@ -772,14 +786,14 @@ if (!isNativePlatform() && 'serviceWorker' in navigator) {
           }));
         }
 
-        // Always check for a fresher service worker on load instead of trusting
-        // the browser's HTTP cache for the registration script. Do this only
-        // after every installation state is covered by the listeners above.
-        registration.update().catch((error) => {
-          reportTaskEvent('failed', 'service_worker.update_check', 'update', 'index', {
-            reason: 'update_failed',
-          }, 'warn', error instanceof Error ? error.message : String(error || 'update failed'));
-        });
+        // register() already started the first install. update() needs a live registration.
+        if (registration.active && !registration.installing) {
+          registration.update().catch((error) => {
+            reportTaskEvent('failed', 'service_worker.update_check', 'update', 'index', {
+              reason: 'update_failed',
+            }, 'warn', error instanceof Error ? error.message : String(error || 'update failed'));
+          });
+        }
       })
       .catch((error) => {
         swStatus.error = error.message || 'Registration failed';
@@ -805,7 +819,7 @@ if (!isNativePlatform() && 'serviceWorker' in navigator) {
       });
     });
   }
-} else {
+} else if (!isBundledNativeRuntime() && !isNativePlatform()) {
   // Service workers not supported - notify for user awareness
   swStatus.error = 'Service workers not supported in this browser';
   reportClientEvent('sw.unsupported', { level: 'info', message: swStatus.error });
