@@ -5300,6 +5300,7 @@ const getDeviceMemoryBucket = (): string => {
 
         scanInProgressRef.current = true;
         lastScanTimeRef.current = Date.now();
+        const scanWalletAddress = walletService.getAddress();
         const previousScanVersion = scanVersionRef.current;
         const currentScanVersion = previousScanVersion + 1;
         scanVersionRef.current = currentScanVersion;
@@ -6326,6 +6327,14 @@ const getDeviceMemoryBucket = (): string => {
             try {
                 const encryptedWallet = safeReadWallet();
                 if (encryptedWallet) {
+                    // Restore can start from the render before setAddress has taken effect.
+                    // Bind every cache write to the wallet actually scanned and stored.
+                    const cacheAddress = encryptedWallet.address || scanWalletAddress;
+                    if (!scanWalletAddress || walletService.getAddress() !== scanWalletAddress ||
+                        (cacheAddress !== scanWalletAddress && cacheAddress !== walletService.getLegacyAddress())) {
+                        return { terminalState: 'cancelled', reason: 'wallet changed during scan' };
+                    }
+                    encryptedWallet.address = cacheAddress;
                     encryptedWallet.height = provenNetworkHeight;
                     if (result.keyImagesCsv) {
                         encryptedWallet.keyImagesCsv = result.keyImagesCsv;
@@ -6348,17 +6357,15 @@ const getDeviceMemoryBucket = (): string => {
                     let idbTxsRaw: string | null = null;
                     let idbHistoryRaw: string | null = null;
                     let idbKeyImagesRaw: string | null = null;
-                    if (address) {
-                        [idbTxsRaw, idbHistoryRaw, idbKeyImagesRaw] = await Promise.all([
-                            loadFromIndexedDB(`wallet_txs_${address}`),
-                            loadFromIndexedDB(`wallet_history_${address}`),
-                            loadFromIndexedDB(`wallet_keyimages_${address}`)
-                        ]);
-                        if (idbTxsRaw) {
-                            cachedTxs = JSON.parse(idbTxsRaw);
-                        } else if (encryptedWallet.cachedTransactions?.length) {
-                            cachedTxs = encryptedWallet.cachedTransactions;
-                        }
+                    [idbTxsRaw, idbHistoryRaw, idbKeyImagesRaw] = await Promise.all([
+                        loadFromIndexedDB(`wallet_txs_${cacheAddress}`),
+                        loadFromIndexedDB(`wallet_history_${cacheAddress}`),
+                        loadFromIndexedDB(`wallet_keyimages_${cacheAddress}`)
+                    ]);
+                    if (idbTxsRaw) {
+                        cachedTxs = JSON.parse(idbTxsRaw);
+                    } else if (encryptedWallet.cachedTransactions?.length) {
+                        cachedTxs = encryptedWallet.cachedTransactions;
                     }
 
                     const inMemoryTxs = transactionsRef.current;
@@ -6765,7 +6772,7 @@ const getDeviceMemoryBucket = (): string => {
                     delete walletForStorage.cachedWalletHistory;
                     delete walletForStorage.cachedSpentKeyImages;
 
-                    if (address && shouldPersistScanState) {
+                    if (shouldPersistScanState) {
                         reportClientEvent('scan.persistence_started', {
                             level: 'info',
                             context: {
@@ -6803,23 +6810,22 @@ const getDeviceMemoryBucket = (): string => {
                             ? JSON.stringify(largeData.cachedSpentKeyImages)
                             : null;
 
-                        if (walletCacheHex) {
-                            savePromises.push(saveToIndexedDB(`wallet_cache_${address}`, walletCacheHex));
-                        }
+                        if (!walletCacheHex) throw new Error('Could not export wallet state for the scan checkpoint');
+                        savePromises.push(saveToIndexedDB(`wallet_cache_${cacheAddress}`, walletCacheHex));
                         if (nextTransactionsJson) {
-                            savePromises.push(saveToIndexedDBIfChanged(`wallet_txs_${address}`, nextTransactionsJson, idbTxsRaw));
+                            savePromises.push(saveToIndexedDBIfChanged(`wallet_txs_${cacheAddress}`, nextTransactionsJson, idbTxsRaw));
                         } else if (isAuthoritativeFullRestoreScan && idbTxsRaw) {
-                            savePromises.push(deleteFromIndexedDB(`wallet_txs_${address}`));
+                            savePromises.push(deleteFromIndexedDB(`wallet_txs_${cacheAddress}`));
                         }
                         if (nextHistoryJson) {
-                            savePromises.push(saveToIndexedDBIfChanged(`wallet_history_${address}`, nextHistoryJson, idbHistoryRaw));
+                            savePromises.push(saveToIndexedDBIfChanged(`wallet_history_${cacheAddress}`, nextHistoryJson, idbHistoryRaw));
                         } else if (isAuthoritativeFullRestoreScan && idbHistoryRaw) {
-                            savePromises.push(deleteFromIndexedDB(`wallet_history_${address}`));
+                            savePromises.push(deleteFromIndexedDB(`wallet_history_${cacheAddress}`));
                         }
                         if (nextKeyImagesJson) {
-                            savePromises.push(saveToIndexedDBIfChanged(`wallet_keyimages_${address}`, nextKeyImagesJson, idbKeyImagesRaw));
+                            savePromises.push(saveToIndexedDBIfChanged(`wallet_keyimages_${cacheAddress}`, nextKeyImagesJson, idbKeyImagesRaw));
                         } else if (isAuthoritativeFullRestoreScan && idbKeyImagesRaw) {
-                            savePromises.push(deleteFromIndexedDB(`wallet_keyimages_${address}`));
+                            savePromises.push(deleteFromIndexedDB(`wallet_keyimages_${cacheAddress}`));
                         }
 
                         const saveResults = await Promise.all(savePromises);
@@ -6838,7 +6844,7 @@ const getDeviceMemoryBucket = (): string => {
                                 }));
 
                                 await walletStateService.save(
-                                    address,
+                                    cacheAddress,
                                     walletCacheHex,
                                     subaddressMap,
                                     provenNetworkHeight,
@@ -6885,6 +6891,9 @@ const getDeviceMemoryBucket = (): string => {
                         });
                     }
 
+                    if (scanVersionRef.current !== currentScanVersion || walletService.getAddress() !== scanWalletAddress) {
+                        return { terminalState: 'cancelled', reason: 'wallet changed while saving scan' };
+                    }
                     if (!safeWriteWallet(walletForStorage)) {
                         throw new Error('Could not persist wallet scan metadata');
                     }
