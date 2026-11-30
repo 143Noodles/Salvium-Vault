@@ -84,7 +84,6 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [loadingSelection, setLoadingSelection] = useState<'create' | 'restore' | null>(null);
   const [processingNext, setProcessingNext] = useState(false);
 
   const [daemonHeight, setDaemonHeight] = useState(0);
@@ -138,6 +137,13 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
       generateNewSeed();
     }
   }, [mode]);
+
+  const beginSetup = (nextMode: 'create' | 'restore') => {
+    // The service worker can finish tightening CSP in the same turn as this click.
+    // Publish the chosen route before that handler decides whether an idle reload is safe.
+    window.history.replaceState(null, '', buildOnboardingUrl(window.location.href, nextMode));
+    setMode(nextMode);
+  };
 
   const generateNewSeed = async () => {
     const task = startTaskTelemetry('wallet.generate_seed', 'Onboarding');
@@ -316,7 +322,6 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
     setPassword('');
     setConfirmPassword('');
     setError('');
-    setLoadingSelection(null);
   };
 
   const handleVaultModeChange = (nextVaultMode: VaultMode) => {
@@ -421,13 +426,12 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
 
               <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 px-0 sm:px-0">
                 <button
-                  onClick={() => { setLoadingSelection('create'); setTimeout(() => setMode('create'), 500); }}
-                  disabled={!!loadingSelection}
+                  onClick={() => beginSetup('create')}
                   className="group relative overflow-hidden rounded-xl sm:rounded-2xl bg-[#13131f] border border-white/10 p-4 sm:p-5 flex flex-col items-center justify-center gap-2 sm:gap-3 transition-all duration-300 hover:border-accent-primary/50 hover:bg-[#1c1c2e] hover:-translate-y-1 hover:shadow-2xl hover:shadow-accent-primary/20 disabled:opacity-70 disabled:pointer-events-none"
                 >
                   <div className="absolute inset-0 bg-gradient-to-br from-accent-primary/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-500"></div>
                   <div className="p-2.5 sm:p-3 rounded-full bg-accent-primary/10 text-accent-primary group-hover:scale-110 transition-transform duration-300 ring-1 ring-white/5 group-hover:ring-accent-primary/30 shadow-[0_0_15px_-3px_rgba(99,102,241,0.3)]">
-                    {loadingSelection === 'create' ? <Loader2 size={24} className="animate-spin" /> : <Plus size={24} strokeWidth={2} />}
+                    <Plus size={24} strokeWidth={2} />
                   </div>
                   <div className="text-center relative z-10">
                     <h3 className="text-white font-bold text-base mb-1">{t('onboarding.createWallet.title')}</h3>
@@ -436,13 +440,12 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
                 </button>
 
                 <button
-                  onClick={() => { setLoadingSelection('restore'); setTimeout(() => setMode('restore'), 500); }}
-                  disabled={!!loadingSelection}
+                  onClick={() => beginSetup('restore')}
                   className="group relative overflow-hidden rounded-xl sm:rounded-2xl bg-[#13131f] border border-white/10 p-4 sm:p-5 flex flex-col items-center justify-center gap-2 sm:gap-3 transition-all duration-300 hover:border-accent-secondary/50 hover:bg-[#1c1c2e] hover:-translate-y-1 hover:shadow-2xl hover:shadow-accent-secondary/20 disabled:opacity-70 disabled:pointer-events-none"
                 >
                   <div className="absolute inset-0 bg-gradient-to-br from-accent-secondary/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-500"></div>
                   <div className="p-2.5 sm:p-3 rounded-full bg-accent-secondary/10 text-accent-secondary group-hover:scale-110 transition-transform duration-300 ring-1 ring-white/5 group-hover:ring-accent-secondary/30 shadow-[0_0_15px_-3px_rgba(139,92,246,0.3)]">
-                    {loadingSelection === 'restore' ? <Loader2 size={24} className="animate-spin" /> : <Download size={24} strokeWidth={2} />}
+                    <Download size={24} strokeWidth={2} />
                   </div>
                   <div className="text-center relative z-10">
                     <h3 className="text-white font-bold text-base mb-1">{t('onboarding.restoreWallet.title')}</h3>
@@ -501,14 +504,13 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
 
           <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-4 px-4 sm:px-0">
             <button
-              onClick={() => { setLoadingSelection('create'); setTimeout(() => setMode('create'), 500); }}
-              disabled={!!loadingSelection}
+              onClick={() => beginSetup('create')}
               className="group relative overflow-hidden rounded-2xl bg-[#13131f] border border-white/10 p-5 flex flex-col items-center justify-center gap-3 transition-all duration-300 hover:border-accent-primary/50 hover:bg-[#1c1c2e] hover:-translate-y-1 hover:shadow-2xl hover:shadow-accent-primary/20 disabled:opacity-70 disabled:pointer-events-none"
             >
               <div className="absolute inset-0 bg-gradient-to-br from-accent-primary/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-500"></div>
 
               <div className="p-3 rounded-full bg-accent-primary/10 text-accent-primary group-hover:scale-110 transition-transform duration-300 ring-1 ring-white/5 group-hover:ring-accent-primary/30 shadow-[0_0_15px_-3px_rgba(99,102,241,0.3)]">
-                {loadingSelection === 'create' ? <Loader2 size={28} className="animate-spin" /> : <Plus size={28} strokeWidth={2} />}
+                <Plus size={28} strokeWidth={2} />
               </div>
 
               <div className="text-center relative z-10">
@@ -518,14 +520,13 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
             </button>
 
             <button
-              onClick={() => { setLoadingSelection('restore'); setTimeout(() => setMode('restore'), 500); }}
-              disabled={!!loadingSelection}
+              onClick={() => beginSetup('restore')}
               className="group relative overflow-hidden rounded-2xl bg-[#13131f] border border-white/10 p-5 flex flex-col items-center justify-center gap-3 transition-all duration-300 hover:border-accent-secondary/50 hover:bg-[#1c1c2e] hover:-translate-y-1 hover:shadow-2xl hover:shadow-accent-secondary/20 disabled:opacity-70 disabled:pointer-events-none"
             >
               <div className="absolute inset-0 bg-gradient-to-br from-accent-secondary/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-500"></div>
 
               <div className="p-3 rounded-full bg-accent-secondary/10 text-accent-secondary group-hover:scale-110 transition-transform duration-300 ring-1 ring-white/5 group-hover:ring-accent-secondary/30 shadow-[0_0_15px_-3px_rgba(139,92,246,0.3)]">
-                {loadingSelection === 'restore' ? <Loader2 size={28} className="animate-spin" /> : <Download size={28} strokeWidth={2} />}
+                <Download size={28} strokeWidth={2} />
               </div>
 
               <div className="text-center relative z-10">
@@ -611,7 +612,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
               </div>
 
               <div className={isMobile ? 'grid grid-cols-2 gap-2 pt-1' : 'flex gap-3 pt-2'}>
-                <Button variant="ghost" onClick={() => { setLoadingSelection(null); setMode('initial'); }} className={isMobile ? 'w-full h-10 !px-2 !py-0' : 'flex-1'}>{t('common.back')}</Button>
+                <Button variant="ghost" onClick={() => setMode('initial')} className={isMobile ? 'w-full h-10 !px-2 !py-0' : 'flex-1'}>{t('common.back')}</Button>
                 <Button variant="secondary" onClick={copySeed} className={isMobile ? 'w-full h-10 !px-2 !py-0' : 'flex-1'} disabled={!generatedSeed}>
                   <Copy size={16} className="mr-2" />
                   {t('common.copy')}
