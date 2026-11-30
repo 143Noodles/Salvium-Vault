@@ -1,4 +1,4 @@
-import { setActiveTimeout } from '../../utils/activeTime';
+import { createActiveClock, setActiveTimeout } from '../../utils/activeTime';
 /**
  * Main-thread client for wallet/wallet-host.worker.js.
  *
@@ -48,7 +48,8 @@ interface PendingEntry {
   reject: (error: Error) => void;
   timer: () => void;
   label: string;
-  startedAt?: number;
+  startedAt: number;
+  foregroundElapsed: () => number;
   timeoutMs: number;
   // Set when the soft timeout fired: the caller has been rejected, but the worker
   // (no cancellation) may still be running this op. We keep the slot until the
@@ -272,7 +273,8 @@ export class WalletWorkerClient {
     const req = this.queue.shift()!;
     this.dispatching = true;
     const startedAt = performance.now();
-    const timer = setActiveTimeout(() => this.onSoftTimeout(req.message.id), req.timeoutMs);
+    const clock = createActiveClock();
+    const timer = setActiveTimeout(() => this.onSoftTimeout(req.message.id), req.timeoutMs, clock);
 
     this.pending.set(req.message.id, {
       resolve: req.resolve,
@@ -280,6 +282,7 @@ export class WalletWorkerClient {
       timer,
       label: req.label,
       startedAt,
+      foregroundElapsed: clock.now,
       timeoutMs: req.timeoutMs,
     });
 
@@ -313,7 +316,8 @@ export class WalletWorkerClient {
       message: `${entry.label} timed out`,
       context: {
         label: entry.label,
-        durationMs: Math.round(performance.now() - (entry.startedAt ?? performance.now())),
+        durationMs: Math.round(entry.foregroundElapsed()),
+        elapsedMs: Math.round(performance.now() - entry.startedAt),
         outcome: 'timeout',
       },
     });
@@ -353,20 +357,21 @@ export class WalletWorkerClient {
         this.pending.delete(data.id);
         entry.timer();
         if (entry.hardTimer) entry.hardTimer();
-        // Slow-op attribution: every worker call >2s is reported with its label so
-        // field telemetry can name exactly which WASM op eats wall-clock. Skip if the
-        // soft timeout already reported (and rejected) this op.
-        if (!entry.timedOut && entry.startedAt !== undefined) {
-          const tookMs = Math.round(performance.now() - entry.startedAt);
-          if (tookMs > 2000) {
+        if (!entry.timedOut) {
+          const elapsedMs = Math.round(performance.now() - entry.startedAt);
+          const foregroundMs = Math.round(entry.foregroundElapsed());
+          // A suspended tab can receive the result minutes after the worker finished.
+          // Older workers and error replies may omit the execution time.
+          const workerMs = data.ok && Number.isFinite(data.durationMs) && data.durationMs >= 0
+            ? data.durationMs : undefined;
+          const durationMs = workerMs ?? foregroundMs;
+          if (Math.max(elapsedMs, durationMs) > 2000) {
             reportClientEvent('wallet.slow_op', {
-              level: tookMs > 10000 ? 'warn' : 'info',
-              message: `${entry.label} took ${tookMs}ms`,
-              context: { label: entry.label, durationMs: tookMs, outcome: data.ok ? 'ok' : 'error' },
+              level: !data.ok || Math.max(durationMs, foregroundMs) > 10000 ? 'warn' : 'info',
+              message: `${entry.label}: ${durationMs}ms ${workerMs === undefined ? 'foreground' : 'in worker'}, ${elapsedMs}ms elapsed`,
+              context: { label: entry.label, durationMs, foregroundMs, elapsedMs, outcome: data.ok ? 'ok' : 'error' },
             });
           }
-        }
-        if (!entry.timedOut) {
           if (data.ok) {
             entry.resolve(data.value);
           } else {

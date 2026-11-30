@@ -30,8 +30,7 @@ export function createActiveClock(pauseOffline = false) {
 }
 
 /** A worker's execution deadline must not expire while its page is suspended. */
-export function setActiveTimeout(callback: () => void, timeoutMs: number): () => void {
-  const clock = createActiveClock();
+export function setActiveTimeout(callback: () => void, timeoutMs: number, clock = createActiveClock()): () => void {
   let timer: ReturnType<typeof setTimeout>;
   let stopped = false;
   const stop = () => {

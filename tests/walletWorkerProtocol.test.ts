@@ -215,6 +215,22 @@ describe('WalletWorkerClient', () => {
       if (!request || request.kind !== 'call') throw new Error('export was not dispatched');
       spawned.worker.emit({ kind: 'result', id: request.id, ok: true, value: 'exported-cache', durationMs: 20000 });
       await outcome;
+      expect(reportClientEvent).toHaveBeenCalledWith('wallet.slow_op', expect.objectContaining({
+        level: 'warn',
+        context: expect.objectContaining({ durationMs: 20000, foregroundMs: 20000, elapsedMs: 3620000 }),
+      }));
+      const fast = client.call('export_wallet_cache_hex');
+      at += 10;
+      visibility = 'hidden'; document.dispatchEvent(new Event('visibilitychange'));
+      at += 900000;
+      const secondRequest = spawned.worker.sent.at(-1);
+      if (!secondRequest || secondRequest.kind !== 'call') throw new Error('second export was not dispatched');
+      spawned.worker.emit({ kind: 'result', id: secondRequest.id, ok: true, value: 'cache', durationMs: 4 });
+      await expect(fast).resolves.toBe('cache');
+      expect(reportClientEvent).toHaveBeenLastCalledWith('wallet.slow_op', expect.objectContaining({
+        level: 'info',
+        context: expect.objectContaining({ durationMs: 4, foregroundMs: 10, elapsedMs: 900010 }),
+      }));
       expect(spawned.worker.terminated).toBe(false);
     } finally {
       client?.terminate(); time.mockRestore(); visible.mockRestore(); vi.useRealTimers();

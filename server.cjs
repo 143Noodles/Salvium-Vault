@@ -624,7 +624,7 @@ function sanitizeClientTelemetryContext(context) {
         'preSnapshotTokenAssetCount', 'postSnapshotTokenAssetCount',
         'buildId', 'browser', 'path', 'online', 'visibility', 'displayMode', 'level',
         'phase', 'status', 'progress', 'durationMs', 'thresholdMs', 'httpStatus',
-        'label', 'outcome', 'totalMs', 'parseMs', 'importMs', 'restoreMs',
+        'label', 'outcome', 'foregroundMs', 'totalMs', 'parseMs', 'importMs', 'restoreMs',
         'decryptMs', 'expandMs', 'subaddressMs', 'cacheBytes',
         'endpoint', 'asset', 'swState', 'wasmReady', 'wasmVariant', 'fallbackAvailable',
         'featureProbe', 'hasWallet', 'isScanning',

@@ -9653,9 +9653,9 @@ const getDeviceMemoryBucket = (): string => {
     // cachedOutputsHex from) AND (b) via refreshWalletState (walletStateService: resume-height +
     // spends) makes reopen resume at the tip with txs intact and NO rescan. Persisting MORE often is
     // strictly safer (lossless); callers keep the ~400-570ms export off the critical path (hidden /
-    // idle). lastPersistedWalletHeightRef tracks the last durably-saved height so the periodic saver
+    // idle). lastCheckpointRef tracks the last durably-saved height so the periodic saver
     // only runs when the chain actually advanced.
-    const lastPersistedWalletHeightRef = React.useRef<number>(0);
+    const lastCheckpointRef = React.useRef<{ address: string; height: number } | null>(null);
     const persistFullStateNow = useCallback(async (): Promise<boolean> => {
         const persistBlocked = (stage: string) => {
             // Deferrals (no wallet yet, scan running) are normal; the export anomalies are not.
@@ -9707,11 +9707,25 @@ const getDeviceMemoryBucket = (): string => {
         // Reuse the export above (was a second full O(wallet) serialize) and skip the send-readiness
         // recomputes -- this is a persistence-only path. Measured: 3.9s -> ~1 export per persist.
         const r = await refreshWalletState({ preExport: exported, light: true });
-        try { lastPersistedWalletHeightRef.current = walletService.getSyncStatus().walletHeight || syncStatusRef.current.walletHeight || lastPersistedWalletHeightRef.current; } catch {}
+        if (r.success) lastCheckpointRef.current = { address, height: syncStatus.walletHeight };
         return r.success;
-    }, [isWalletReady, address, refreshWalletState]);
+    }, [address, refreshWalletState, syncStatus.walletHeight]);
     const persistFullStateNowRef = React.useRef(persistFullStateNow);
     persistFullStateNowRef.current = persistFullStateNow;
+
+    // The periodic state-service and idle timers can fire during the same slow export.
+    const persistScheduledCheckpoint = React.useMemo(() => {
+        let running = false;
+        return async () => {
+            if (!address || running || isResettingRef.current) return;
+            running = true;
+            try {
+                await persistFullStateNowRef.current();
+            } finally {
+                running = false;
+            }
+        };
+    }, [address]);
 
     // Persist when the tab goes hidden (clean background / close). Runs while hidden => no freeze.
     useEffect(() => {
@@ -9731,6 +9745,7 @@ const getDeviceMemoryBucket = (): string => {
     useEffect(() => {
         if (!isWalletReady || !walletService.hasWallet()) return;
         const PERSIST_INTERVAL_MS = 180000; // ~3 min
+        let cancelled = false;
         const runIdle = (cb: () => void) => {
             const ric = (window as any).requestIdleCallback;
             if (typeof ric === "function") ric(cb, { timeout: 5000 });
@@ -9740,12 +9755,13 @@ const getDeviceMemoryBucket = (): string => {
             if (scanInProgressRef.current || cspScanService.isScanningInProgress()) return;
             let h = 0;
             try { h = walletService.getSyncStatus().walletHeight || syncStatusRef.current.walletHeight || 0; } catch {}
-            if (h <= lastPersistedWalletHeightRef.current) return; // chain hasn't advanced -> nothing new
-            runIdle(() => { void persistFullStateNowRef.current?.(); });
+            const saved = lastCheckpointRef.current;
+            if (h <= 0 || (saved?.address === address && h <= saved.height)) return;
+            runIdle(() => { if (!cancelled) void persistScheduledCheckpoint(); });
         };
         const interval = setInterval(tick, PERSIST_INTERVAL_MS);
-        return () => clearInterval(interval);
-    }, [isWalletReady]);
+        return () => { cancelled = true; clearInterval(interval); };
+    }, [isWalletReady, address, persistScheduledCheckpoint]);
 
     const reportRestorePhase2Progress = useCallback((networkHeight: number, actualStartHeight: number, progress: ScanProgress) => {
         const normalized = typeof progress.overallProgress === 'number'
@@ -10189,7 +10205,11 @@ const getDeviceMemoryBucket = (): string => {
                 return;
             }
 
-            await refreshWalletState();
+            if (immediate) {
+                await refreshWalletState();
+            } else {
+                await persistScheduledCheckpoint();
+            }
         };
 
         const handleHealthWarning = (event: Event) => {
@@ -10237,7 +10257,7 @@ const getDeviceMemoryBucket = (): string => {
             window.removeEventListener('walletStateHealthWarning', handleHealthWarning);
             window.removeEventListener('walletWorkerCrashed', handleWorkerCrash);
         };
-    }, [address, refreshWalletState]);
+    }, [address, refreshWalletState, persistScheduledCheckpoint]);
 
     useEffect(() => {
         const restoreSessionActive = scanSession?.type === 'restore-full-rescan' && scanSession.status === 'active';
