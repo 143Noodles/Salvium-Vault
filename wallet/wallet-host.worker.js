@@ -272,6 +272,9 @@ async function handleInit(config) {
         };
         const isWasmCompileFailure = function (e) {
             const m = (e && (e.message || e.name)) ? String(e.message || e.name) : String(e);
+            // Emscripten also wraps interrupted downloads in "Aborted(...)". Let the
+            // existing network retry reload the same WASM variant in that case.
+            if (/load failed|networkerror|network error|failed to fetch|timed? ?out/i.test(m)) return false;
             return /CompileError|Compiling function|Invalid opcode|magic word|wasm (streaming )?compile|instantiate|Aborted\(/i.test(m);
         };
         try {

@@ -482,7 +482,7 @@ class CSPScanner {
     }
 
     static WASM_VERSION = '8.2.38-v113c';
-    static WORKER_VERSION = 'bb4a26223ef3f509fcc7368ad7a9d43c15ae2966906feaa3ab6f4090adfd01d8';
+    static WORKER_VERSION = '35975aaa7cb4551663a9670f7f5ca5e094ecfc1919e2843126c4e9c367477a70';
 
     // fetch() with a hard timeout so a stuck/half-open connection can't hang init/scan forever.
     static async fetchWithTimeout(url, options = {}, timeoutMs = 60000) {
@@ -827,7 +827,13 @@ class CSPScanner {
         // Highest height the bundle stream has contiguously dispatched, so the
         // caller can recover (batch-fetch) the remainder if the stream aborts.
         this.streamLastDispatchedEnd = 0;
-        let streamStallTimer = null;
+        const streamController = new AbortController();
+        this.bundleController = streamController;
+        const generation = this._scanGeneration;
+        let streamStallTimer;
+        let rateTimer;
+        let receivedBytes = 0;
+        let intentionalFallback = false;
         try {
             const fetchStart = performance.now();
             this.emitTelemetry('scan.scanner_bundle_stream_started', {
@@ -838,7 +844,6 @@ class CSPScanner {
             const cacheEpochParam = this.cspCacheEpoch ? `?csp_epoch=${encodeURIComponent(this.cspCacheEpoch)}` : '';
             // Stall watchdog: abort if no bytes arrive for 60s (reset on each read); a bare reader.read() never settles on a half-open socket.
             const STREAM_STALL_MS = 60000;
-            const streamController = new AbortController();
             streamStallTimer = setTimeout(() => streamController.abort(), STREAM_STALL_MS);
             const response = await fetch(`${this.getBulkBaseUrl()}/api/csp-bundle${cacheEpochParam}`, {
                 method: 'GET',
@@ -863,7 +868,31 @@ class CSPScanner {
             const reader = response.body.getReader();
             const contentLength = parseInt(response.headers.get('X-Uncompressed-Size') || response.headers.get('Content-Length') || '0');
 
-            let receivedBytes = 0;
+            // A trickle kept resetting the silence timer for hours. Sample the actual body
+            // rate and switch the undispatched suffix to independent batch requests.
+            const sampleMs = 20000;
+            const minimumBytesPerMs = Math.min(512 * 1024 / 1000, (contentLength || Infinity) / 600000);
+            let sampleAt = performance.now();
+            let sampleBytes = 0;
+            rateTimer = setInterval(() => {
+                const now = performance.now();
+                const elapsed = now - sampleAt;
+                if (elapsed < sampleMs) return;
+                const bytes = receivedBytes - sampleBytes;
+                sampleAt = now;
+                sampleBytes = receivedBytes;
+                if (bytes >= minimumBytesPerMs * elapsed) return;
+                // Finish a short remaining tail at its measured rate.
+                if (contentLength && bytes > 0 && contentLength - receivedBytes <= bytes * sampleMs / elapsed) return;
+                intentionalFallback = true;
+                this.emitTelemetry('scan.scanner_bundle_slow', {
+                    responseBytes: receivedBytes,
+                    durationMs: Math.round(elapsed),
+                    bytesReceived: bytes,
+                    requestHeight: this.streamLastDispatchedEnd
+                }, 'warn', 'Slow bundle download; continuing with batch requests');
+                streamController.abort();
+            }, sampleMs);
             let buffer = new Uint8Array(1024 * 1024);
             let bufferLen = 0;
 
@@ -885,11 +914,11 @@ class CSPScanner {
             let chunkIndex = [];
 
             let chunksDispatched = 0;
-            let chunksProcessed = 0;
 
             while (true) {
                 const { done, value } = await reader.read();
 
+                if (this.scanAborted || generation !== this._scanGeneration || streamController.signal.aborted) return null;
                 if (done) break;
 
                 clearTimeout(streamStallTimer);
@@ -899,6 +928,7 @@ class CSPScanner {
                 buffer.set(value, bufferLen);
                 bufferLen += value.length;
                 receivedBytes += value.length;
+                this.stats.bytesReceived += value.length;
 
                 if (!headerParsed && bufferLen >= 20) {
                     const view = new DataView(buffer.buffer, 0, bufferLen);
@@ -992,21 +1022,13 @@ class CSPScanner {
                             break;
                         }
                     }
-
-                    if (contentLength > 0) {
-                        const pct = Math.floor((receivedBytes / contentLength) * 100);
-                        if (pct % 10 === 0 && pct > 0) {
-                            const elapsed = (performance.now() - fetchStart) / 1000;
-                            const mbps = (receivedBytes / 1024 / 1024) / elapsed;
-                        }
-                    }
                 }
             }
 
             clearTimeout(streamStallTimer);
 
             // Reject a truncated stream so tail chunks aren't silently skipped; falling back to chunk mode re-fetches the range.
-            if (contentLength > 0 && receivedBytes < contentLength) {
+            if (!headerParsed || chunksDispatched !== chunkCount || (contentLength > 0 && receivedBytes < contentLength)) {
                 this.emitTelemetry('scan.scanner_bundle_stream_truncated', {
                     responseBytes: receivedBytes,
                     expectedBytes: contentLength,
@@ -1015,10 +1037,6 @@ class CSPScanner {
             }
 
             const fetchMs = performance.now() - fetchStart;
-            const sizeMB = (receivedBytes / 1024 / 1024).toFixed(2);
-
-            this.stats.totalChunks = chunksDispatched;
-            this.stats.bytesReceived = receivedBytes;
             this.emitTelemetry('scan.scanner_bundle_stream_completed', {
                 responseItems: chunksDispatched,
                 responseBytes: receivedBytes,
@@ -1035,7 +1053,7 @@ class CSPScanner {
             };
 
         } catch (err) {
-            if (streamStallTimer) clearTimeout(streamStallTimer);
+            if (intentionalFallback || this.scanAborted || generation !== this._scanGeneration) return null;
             this.emitTelemetry('scan.scanner_bundle_stream_failed', {
                 reason: err?.message || String(err),
                 bytesReceived: this.stats?.bytesReceived || 0
@@ -1050,7 +1068,13 @@ class CSPScanner {
             }
             return null;
         } finally {
-            if (managesDispatchState) this.streamDispatchInProgress = false;
+            clearTimeout(streamStallTimer);
+            clearInterval(rateTimer);
+            streamController.abort();
+            if (this.bundleController === streamController) {
+                this.bundleController = null;
+                if (managesDispatchState) this.streamDispatchInProgress = false;
+            }
         }
     }
 
@@ -2748,6 +2772,7 @@ class CSPScanner {
             await this.initWorkers();
             if (cancelled()) return;
 
+            this.stats.totalChunks = chunksNeeded;
             this.streamDispatchInProgress = true;
             const bundle = await this.streamCspBundle();
             if (cancelled()) return;
@@ -2778,8 +2803,6 @@ class CSPScanner {
                     });
                 }
 
-                this.stats.totalChunks += gapChunks;
-
                 if (!(bundle && bundle.chunkCount > 0)) {
                     this.emitTelemetry('scan.scanner_bundle_gap_recovered', {
                         requestHeight: gapStart,
@@ -2794,7 +2817,7 @@ class CSPScanner {
         }
 
 
-        if (this.taskQueue.length === 0 && this.stats.completedChunks === 0) {
+        if (!useStreaming) {
             if (this.useBatchMode) {
                 const blocksPerBatch = this.batchSize * this.chunkSize;
 
@@ -3033,6 +3056,7 @@ class CSPScanner {
         if (!this.isScanning) return;
 
         this.scanAborted = true;
+        this.bundleController?.abort();
         this.isScanning = false;
         this.taskQueue = [];
 

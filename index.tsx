@@ -327,8 +327,12 @@ const startRuntimeFreshnessMonitor = () => {
 
       const serviceWorkerWasmVersion = typeof data.wasmVersion === 'string' ? data.wasmVersion : '';
       const serviceWorkerWasmChanged = Boolean(serviceWorkerWasmVersion && serviceWorkerWasmVersion !== WASM_CACHE_VERSION);
-      if (Number(data.oldCacheCount || 0) > 0 || serviceWorkerWasmChanged) {
+      if (serviceWorkerWasmChanged) {
         void clearVaultCachesAndReload(`service_worker_updated:${String(data.cacheVersion || '')}:${serviceWorkerWasmVersion}`);
+      } else if (Number(data.oldCacheCount || 0) > 0) {
+        // An already-current page can install the new worker and clean an older cache.
+        // Confirm that the running bundle is stale before interrupting wallet startup.
+        void checkForStaleRuntimeAssets('service_worker_updated', true);
       }
     });
   }

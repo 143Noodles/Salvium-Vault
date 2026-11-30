@@ -167,7 +167,7 @@ const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, onReset }) => {
 
               <Button type="submit" className="w-full" disabled={isLoading}>
                 {isLoading ? <Loader2 size={18} className="mr-2 animate-spin" /> : <Lock size={18} className="mr-2" />}
-                {isLoading ? t('lockScreen.unlocking') : t('lockScreen.unlock')}
+                <span>{isLoading ? t('lockScreen.unlocking') : t('lockScreen.unlock')}</span>
               </Button>
 
               {isBioAvailable && BiometricService.isEnabled() && (

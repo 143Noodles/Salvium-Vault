@@ -119,6 +119,30 @@ describe('csp-scanner.worker routing', () => {
     });
   });
 
+  it('returns a retryable batch failure when headers arrive but the body stalls', async () => {
+    vi.useFakeTimers();
+    try {
+      const context = createWorkerContext({});
+      Object.assign(context, {
+        AbortController, setTimeout, clearTimeout,
+        fetch: async (_url: string, { signal }: RequestInit) => new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1]));
+            signal!.addEventListener('abort', () => controller.error(new Error('aborted')));
+          },
+        })),
+      });
+      const pending = vm.runInContext('handleScanCspBatch({ startHeight: 1000, chunkCount: 2 })', context);
+      await vi.advanceTimersByTimeAsync(60000);
+      await pending;
+      expect(context.self.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'SCAN_ERROR', startHeight: 1000, error: expect.stringContaining('CSP fetch timeout'),
+      }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('returns a covered empty result for an all-beyond-tip batch 404', async () => {
     const context = createWorkerContext({});
     const postMessage = (context as any).self.postMessage;

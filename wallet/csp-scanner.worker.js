@@ -97,6 +97,23 @@ function resolveFetchUrl(pathOrUrl) {
 }
 
 
+// Keep the deadline armed until the complete body is available. Returning only
+// the headers let a half-open download occupy the sole mobile worker indefinitely.
+async function fetchCspBody(url) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60000);
+    try {
+        const response = await fetch(url, { signal: controller.signal });
+        const buffer = response.ok ? await response.arrayBuffer() : null;
+        return { response, buffer };
+    } catch (error) {
+        if (controller.signal.aborted) throw new Error('CSP fetch timeout');
+        throw error;
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
 let sharedBuffer = null;
 let sharedBufferSize = 0;
 
@@ -400,20 +417,11 @@ async function handleScanCsp(msg) {
         const cacheEpochParam = cspCacheEpoch ? `&csp_epoch=${encodeURIComponent(cspCacheEpoch)}` : '';
         let url = resolveFetchUrl(`/api/csp-cached?start_height=${startHeight}&count=${count}&v=${CSP_FORMAT_VERSION}${cacheEpochParam}${cacheBuster}`);
 
-        // Fetch timeout: a stuck/half-open socket would otherwise hang this worker until the parent watchdog fires.
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 60000);
-        let response;
-        try {
-            response = await fetch(url, { redirect: 'follow', signal: controller.signal });
-        } finally {
-            clearTimeout(timeoutId);
-        }
+        const { response, buffer: cspBuffer } = await fetchCspBody(url);
         if (!response.ok) {
             throw new Error(`CSP fetch failed: ${response.status}`);
         }
 
-        const cspBuffer = await response.arrayBuffer();
         const fetchMs = performance.now() - fetchStart;
 
         const txCount = parseInt(response.headers.get('X-CSP-Tx-Count') || '0');
@@ -720,19 +728,7 @@ async function handleScanCspBatch(msg) {
         const cacheEpochParam = cspCacheEpoch ? `&csp_epoch=${encodeURIComponent(cspCacheEpoch)}` : '';
         const url = resolveFetchUrl(`/api/csp-batch?start_height=${startHeight}&chunks=${chunkCount}&v=${CSP_FORMAT_VERSION}${cacheEpochParam}${cacheBuster}`);
 
-        if (isNearTip) {
-        }
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 60000);
-
-        let response;
-        try {
-            response = await fetch(url, { signal: controller.signal });
-        } finally {
-            clearTimeout(timeoutId);
-        }
-
+        const { response, buffer: batchBuffer } = await fetchCspBody(url);
         const tempFetchMs = performance.now() - fetchStart;
 
         if (response.status === 404) {
@@ -781,7 +777,6 @@ async function handleScanCspBatch(msg) {
             throw new Error(`CSP batch fetch failed: ${response.status}`);
         }
 
-        const batchBuffer = await response.arrayBuffer();
         const fetchMs = performance.now() - fetchStart;
 
         const chunksReceived = parseInt(response.headers.get('X-CSP-Chunks') || '0');
@@ -966,15 +961,7 @@ async function handleScanKeyImagesOnly(msg) {
         const cacheEpochParam = cspCacheEpoch ? `&csp_epoch=${encodeURIComponent(cspCacheEpoch)}` : '';
         const url = resolveFetchUrl(`/api/csp-batch?start_height=${startHeight}&chunks=${chunkCount}&v=${CSP_FORMAT_VERSION}${cacheEpochParam}${cacheBuster}`);
 
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 60000);
-
-        let response;
-        try {
-            response = await fetch(url, { signal: controller.signal });
-        } finally {
-            clearTimeout(timeoutId);
-        }
+        const { response, buffer: batchBuffer } = await fetchCspBody(url);
 
         // A 404 only means "legitimately empty" when the server says the range is BEYOND TIP.
         // The other 404 reason (cache_or_generation_failure) and any other non-OK (429 throttle,
@@ -1002,7 +989,6 @@ async function handleScanKeyImagesOnly(msg) {
             throw new Error(`CSP key-image batch fetch failed: ${response.status}`);
         }
 
-        const batchBuffer = await response.arrayBuffer();
         const fetchMs = performance.now() - fetchStart;
         const chunksReceived = parseInt(response.headers.get('X-CSP-Chunks') || '0');
         const batchEndHeight = parseInt(response.headers.get('X-CSP-End') || startHeight);

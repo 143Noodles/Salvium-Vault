@@ -43,6 +43,55 @@ afterEach(() => {
 });
 
 describe('CSPScanner batch recovery', () => {
+  it('moves a trickling bundle to batches at the first incomplete chunk and keeps live progress', async () => {
+    vi.useFakeTimers();
+    const prefix = new Uint8Array(20 + 2 * 16 + 5);
+    const view = new DataView(prefix.buffer);
+    [0x43535042, 1, 2, 0, 1999, 0, 999, 0, 4, 1000, 1999, 4, 1000000]
+      .forEach((value, i) => view.setUint32(i * 4, value, true));
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    let signal!: AbortSignal;
+    const fetch = async (_url: string, options: RequestInit) => {
+      signal = options.signal!;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          source = controller;
+          signal.addEventListener('abort', () => controller.error(new Error('aborted')));
+          controller.enqueue(prefix);
+        },
+      });
+      return new Response(body, { headers: { 'Content-Length': '1000056' } });
+    };
+    const { scanner, telemetry, setNow } = loadScanner({ fetch });
+    scanner.initWorkers = async () => {};
+    scanner.tryDispatchFromCache = async () => false;
+    scanner.cacheChunk = async () => {};
+    scanner.scheduleNextTask = () => {};
+    scanner.recoverServiceWorkerControlledScanFailure = vi.fn();
+    scanner.stats.startHeight = 0;
+    scanner.stats.endHeight = 12000;
+    scanner.batchSize = 3;
+    const dispatch = scanner.dispatchScan(0, 12000, scanner._scanGeneration);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(scanner.stats.totalChunks).toBe(12);
+    expect(scanner.stats.bytesReceived).toBe(prefix.length);
+    expect(scanner.taskQueue.map((task: any) => task.startHeight)).toEqual([0]);
+    setNow(10000);
+    await vi.advanceTimersByTimeAsync(10000);
+    source.enqueue(new Uint8Array(8));
+    setNow(20000);
+    await vi.advanceTimersByTimeAsync(10000);
+    await dispatch;
+    expect(signal.aborted).toBe(true);
+    expect(scanner.stats.totalChunks).toBe(12);
+    expect(scanner.stats.bytesReceived).toBe(prefix.length + 8);
+    const scheduled = scanner.taskQueue.flatMap((task: any) =>
+      Array.from({ length: task.chunkCount || 1 }, (_, i) => task.startHeight + i * 1000));
+    expect(scheduled).toEqual(Array.from({ length: 12 }, (_, i) => i * 1000));
+    expect(scanner.recoverServiceWorkerControlledScanFailure).not.toHaveBeenCalled();
+    expect(telemetry.some(event => event.type === 'scan.scanner_bundle_slow')).toBe(true);
+  });
+
   it('settles an active scan when a reset destroys workers before they can reply', async () => {
     vi.useFakeTimers();
     const { scanner } = loadScanner();

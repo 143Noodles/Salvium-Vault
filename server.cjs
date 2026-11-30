@@ -2103,17 +2103,17 @@ function sendConfiguredWasmAsset(req, res, requestedFilename) {
             'Cross-Origin-Resource-Policy': 'cross-origin'
         };
         return res.sendFile(resolved.fullPath, { headers }, (err) => {
-            if (err) {
-                console.warn('[wasm] Asset send failed', {
-                    requestedFilename,
-                    actualFilename: resolved.actualFilename,
-                    statusCode: err.statusCode || 404,
-                    message: err.message
-                });
+            if (!err) return;
+            if (req.aborted || res.destroyed || ['ECONNABORTED', 'ECONNRESET', 'EPIPE'].includes(err.code)) {
+                console.info('[wasm] Client disconnected during asset download', { requestedFilename });
+                return;
             }
-            if (err && !res.headersSent) {
-                return res.status(err.statusCode || 404).json({ error: 'File not found', details: err.message });
+            const statusCode = err.statusCode || (err.code === 'ENOENT' ? 404 : 500);
+            console.warn('[wasm] Asset send failed', { requestedFilename, statusCode, message: err.message });
+            if (!res.headersSent) {
+                return res.status(statusCode).json({ error: statusCode === 404 ? 'File not found' : 'Asset transfer failed' });
             }
+            res.destroy(err);
         });
     } catch (e) {
         console.warn('[wasm] Asset unavailable', {
@@ -10054,6 +10054,8 @@ app.get(['/api/csp-bundle', '/vault/api/csp-bundle'], async (req, res) => {
                 res.destroy(err);
             }
         });
+        // The client may abandon a slow bundle and continue with batch requests.
+        res.once('close', () => stream.destroy());
         stream.pipe(res);
         console.log('[CSP Bundle] Streaming from disk: ' + chunkCount + ' chunks, ' + (bundleSize / 1024 / 1024).toFixed(2) + ' MB'
             + (streamOptions ? ` (range ${streamOptions.start}-${streamOptions.end})` : ''));

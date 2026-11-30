@@ -574,7 +574,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
               ) : generatedSeed ? (
                 isMobile ? (
                   <div className="bg-black/40 border border-white/10 rounded-xl p-2.5">
-                    <div className="grid grid-cols-3 gap-x-2 gap-y-0.5">
+                    <div translate="no" className="grid grid-cols-3 gap-x-2 gap-y-0.5">
                       {generatedSeed.split(' ').map((word, i) => (
                         <span key={i} className="min-w-0 text-white font-mono text-[10px] leading-4">
                           <span className="text-text-muted/50 text-[9px] mr-0.5">{i + 1}.</span>
@@ -584,7 +584,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
                     </div>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-5 gap-2">
+                  <div translate="no" className="grid grid-cols-5 gap-2">
                     {generatedSeed.split(' ').map((word, i) => (
                       <div key={i} className="bg-black/40 border border-white/10 rounded-lg p-2 flex flex-col items-center relative overflow-hidden group/word hover:border-accent-primary/50 transition-colors">
                         <span className="text-text-muted/50 text-[9px] font-mono select-none mb-0.5">{(i + 1)}</span>
@@ -735,17 +735,9 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
               <div className="flex gap-3">
                 <Button variant="ghost" onClick={() => setCreateStep('seed')} className="flex-1" disabled={isLoading}>{t('common.back')}</Button>
                 <Button className="flex-[2]" onClick={handleCreateWallet} disabled={isLoading}>
-                  {isLoading ? (
-                    <>
-                      <Loader2 size={16} className="mr-2 animate-spin" />
-                      {t('onboarding.setPassword.creating')}
-                    </>
-                  ) : (
-                    <>
-                      {t('onboarding.setPassword.finishSetup')}
-                      <CheckCircle2 size={16} className="ml-2" />
-                    </>
-                  )}
+                  {isLoading && <Loader2 size={16} className="mr-2 animate-spin" />}
+                  <span>{isLoading ? t('onboarding.setPassword.creating') : t('onboarding.setPassword.finishSetup')}</span>
+                  {!isLoading && <CheckCircle2 size={16} className="ml-2" />}
                 </Button>
               </div>
             </Card>
@@ -851,7 +843,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
                   disabled={restoreSeed.trim().split(/\s+/).length < 12 || processingNext}
                   onClick={() => { setProcessingNext(true); setTimeout(() => { setRestoreStep('password'); setProcessingNext(false); }, 500); }}
                 >
-                  {processingNext ? <Loader2 size={16} className="animate-spin" /> : <>{t('common.next')} <ChevronRight size={16} className="ml-2" /></>}
+                  {processingNext ? <Loader2 size={16} className="animate-spin" /> : <><span>{t('common.next')}</span><ChevronRight size={16} className="ml-2" /></>}
                 </Button>
               </div>
             </Card>
@@ -910,17 +902,9 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
               <div className="flex gap-3">
                 <Button variant="ghost" onClick={() => setRestoreStep('input')} className="flex-1" disabled={isLoading}>{t('common.back')}</Button>
                 <Button className="flex-[2]" onClick={handleRestoreWallet} disabled={isLoading}>
-                  {isLoading ? (
-                    <>
-                      <Loader2 size={16} className="mr-2 animate-spin" />
-                      {t('onboarding.restore.restoring')}
-                    </>
-                  ) : (
-                    <>
-                      {t('onboarding.restore.restoreButton')}
-                      <CheckCircle2 size={16} className="ml-2" />
-                    </>
-                  )}
+                  {isLoading && <Loader2 size={16} className="mr-2 animate-spin" />}
+                  <span>{isLoading ? t('onboarding.restore.restoring') : t('onboarding.restore.restoreButton')}</span>
+                  {!isLoading && <CheckCircle2 size={16} className="ml-2" />}
                 </Button>
               </div>
             </Card>
@@ -1037,17 +1021,9 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete }) => {
               <div className="flex gap-3">
                 <Button variant="ghost" onClick={() => setRestoreStep('upload')} className="flex-1" disabled={isDecrypting}>{t('common.back')}</Button>
                 <Button className="flex-[2]" onClick={handleDecryptBackup} disabled={isDecrypting}>
-                  {isDecrypting ? (
-                    <>
-                      <Loader2 size={16} className="mr-2 animate-spin" />
-                      {t('onboarding.restore.backupPassword.decrypting')}
-                    </>
-                  ) : (
-                    <>
-                      {t('onboarding.restore.restoreButton')}
-                      <CheckCircle2 size={16} className="ml-2" />
-                    </>
-                  )}
+                  {isDecrypting && <Loader2 size={16} className="mr-2 animate-spin" />}
+                  <span>{isDecrypting ? t('onboarding.restore.backupPassword.decrypting') : t('onboarding.restore.restoreButton')}</span>
+                  {!isDecrypting && <CheckCircle2 size={16} className="ml-2" />}
                 </Button>
               </div>
             </Card>

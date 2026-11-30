@@ -1527,6 +1527,7 @@ export const WalletProvider: React.FC<WalletProviderProps> = ({ children }) => {
     const [isLockedByAnotherTab, setIsLockedByAnotherTab] = useState(false);
     const tabLockAcquiredRef = React.useRef(false);
 
+    const generatedWalletBirthRef = React.useRef<{ address: string; height: number } | null>(null);
     const sessionSeedRef = React.useRef<string | null>(null);
     const sessionPasswordRef = React.useRef<string | null>(null);
 
@@ -3231,7 +3232,11 @@ const getDeviceMemoryBucket = (): string => {
     };
 
     const generateMnemonic = async (): Promise<string> => {
-        const keys = await walletService.createWallet();
+        const [keys, height] = await Promise.all([
+            walletService.createWallet(),
+            cspScanService.getNetworkHeight().catch(() => 0),
+        ]);
+        generatedWalletBirthRef.current = { address: keys.address, height: Number.isSafeInteger(height) && height > 0 ? height : 0 };
         const mnemonic = keys.mnemonic;
         walletService.clearWallet();
         return mnemonic;
@@ -3244,11 +3249,20 @@ const getDeviceMemoryBucket = (): string => {
 
         isResettingRef.current = false;
 
-        let initialHeight = 0;
-        try {
-            const height = await cspScanService.getNetworkHeight();
-            if (height > 0) initialHeight = height;
-        } catch {
+        // Only a seed freshly generated here has a verified birthday. A caller
+        // providing any other mnemonic keeps the conservative genesis scan.
+        const birth = generatedWalletBirthRef.current;
+        const initialHeight = birth?.address === keys.address ? birth.height : 0;
+        if (initialHeight > 0) {
+            await walletService.setWalletHeight(initialHeight);
+        }
+        if (birth?.address === keys.address) {
+            // Commit the native state before publishing the wallet record. An immediate
+            // close/reopen must have both the encrypted seed and the height-bearing cache.
+            const snapshot = await walletService.exportWalletCache();
+            if (!snapshot?.cache_hex || !(await saveToIndexedDB(`wallet_cache_${keys.address}`, snapshot.cache_hex)).success) {
+                throw new Error('Could not save the new wallet state to this device. Check available storage and try again.');
+            }
         }
 
         const encryptedWallet: EncryptedWallet = {
@@ -3268,6 +3282,7 @@ const getDeviceMemoryBucket = (): string => {
         if (!safeWriteWallet(encryptedWallet)) {
             throw new Error('Could not save your wallet to this device. Free up storage or disable private browsing, then try again. WRITE DOWN YOUR RECOVERY PHRASE before continuing.');
         }
+        generatedWalletBirthRef.current = null;
         markStoredWalletCreated();
 
         sessionSeedRef.current = keys.mnemonic;

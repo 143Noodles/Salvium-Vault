@@ -60,7 +60,8 @@ self.addEventListener('activate', (event) => {
     caches.keys()
       .then(async (keys) => {
         const oldKeys = keys.filter((key) => {
-          return key !== CACHE_VERSION &&
+          return /^salvium-(vault|wasm|static|api)-/.test(key) &&
+                 key !== CACHE_VERSION &&
                  key !== WASM_CACHE &&
                  key !== STATIC_CACHE &&
                  key !== API_CACHE;
