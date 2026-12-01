@@ -694,50 +694,50 @@ export function getFullRestoreJournalPlan(journal: ScanJournalEntry | null) {
   return { walletAddress: journal.walletAddress, scannedChunks, matchedChunks: scannedChunks.filter(height => matched.has(height)) };
 }
 
-export async function getIncompleteJournal(walletAddress: string, restoreSessionId?: string): Promise<ScanJournalEntry | null> {
+async function getWalletJournals(walletAddress: string): Promise<ScanJournalEntry[]> {
   const tx = await openJournalTransaction(JOURNAL_STORE, 'readonly');
-
   return new Promise((resolve, reject) => {
-    const store = tx.objectStore(JOURNAL_STORE);
-    const index = store.index('walletAddress');
-
-    const request = index.getAll(walletAddress);
-
-    request.onsuccess = () => {
-      const entries = request.result as ScanJournalEntry[];
-
-      const incomplete = entries
-        .filter(e => e.phase !== 'complete' && (!restoreSessionId || e.restoreSessionId === restoreSessionId))
-        .sort((a, b) => b.lastUpdateTimestamp - a.lastUpdateTimestamp);
-
-      resolve(incomplete.length > 0 ? incomplete[0] : null);
-    };
-
-    request.onerror = () => {
-      DEBUG && console.error('[ScanJournal] Failed to get incomplete journal:', request.error);
-      reject(request.error);
-    };
-  });
-}
-
-// Older releases published the full-scan checkpoint before saving the native
-// cache. Reuse its verified empty chunks when rebuilding a missing cache.
-export async function getCacheRecoveryJournal(walletAddress: string): Promise<ScanJournalEntry | null> {
-  const [incomplete, checkpoint] = await Promise.all([getIncompleteJournal(walletAddress), getCheckpoint(walletAddress)]);
-  if (!checkpoint?.lastCompletedScanId || checkpoint.lastCoverageManifest?.startHeight !== 0) return incomplete;
-  const tx = await openJournalTransaction(JOURNAL_STORE, 'readonly');
-  const completed = await new Promise<ScanJournalEntry | undefined>((resolve, reject) => {
-    const request = tx.objectStore(JOURNAL_STORE).get(checkpoint.lastCompletedScanId);
+    const request = tx.objectStore(JOURNAL_STORE).index('walletAddress').getAll(walletAddress);
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
-  if (!completed?.restoreSessionId || completed.phase !== 'complete' || completed.walletAddress !== walletAddress ||
-      completed.startHeight !== 0 || completed.coverageManifest?.endHeight !== completed.targetEndHeight ||
-      completed.targetEndHeight !== checkpoint.lastCoverageManifest.endHeight ||
-      completed.targetEndHeight > checkpoint.lastCompletedHeight) return incomplete;
-  const completedCount = getFullRestoreJournalPlan(completed)?.scannedChunks.length ?? 0;
-  const incompleteCount = getFullRestoreJournalPlan(incomplete)?.scannedChunks.length ?? 0;
-  return completedCount > incompleteCount ? completed : incomplete;
+}
+
+export async function getIncompleteJournal(walletAddress: string, restoreSessionId?: string): Promise<ScanJournalEntry | null> {
+  const entries = await getWalletJournals(walletAddress);
+  return entries
+    .filter(entry => entry.phase !== 'complete' && (!restoreSessionId || entry.restoreSessionId === restoreSessionId))
+    .sort((a, b) => b.lastUpdateTimestamp - a.lastUpdateTimestamp)[0] ?? null;
+}
+
+// A short, more recent replay can coexist with the original full restore.
+// Keep the proof that saves the most empty-chunk work when the native cache is missing.
+export async function getCacheRecoveryJournal(walletAddress: string): Promise<ScanJournalEntry | null> {
+  const [entries, checkpoint] = await Promise.all([getWalletJournals(walletAddress), getCheckpoint(walletAddress)]);
+  const recentFirst = entries.sort((a, b) => b.lastUpdateTimestamp - a.lastUpdateTimestamp);
+  const latestIncomplete = recentFirst.find(entry => entry.phase !== 'complete');
+  let best = latestIncomplete ?? null;
+  let bestEmptyChunks = -1;
+  let bestScannedChunks = -1;
+  for (const entry of recentFirst) {
+    const verifiedFull = !!entry.restoreSessionId && entry.startHeight === 0 &&
+      entry.coverageManifest?.endHeight === entry.targetEndHeight;
+    // Older releases wrote the completed checkpoint before the native cache.
+    // A subsequently pruned or replaced checkpoint cannot authorize that proof.
+    const legacyComplete = entry.phase === 'complete' && checkpoint?.lastCompletedScanId === entry.scanId &&
+      checkpoint.lastCoverageManifest?.startHeight === 0 && checkpoint.lastCoverageManifest.endHeight === entry.targetEndHeight &&
+      checkpoint.lastCompletedHeight >= entry.targetEndHeight;
+    if (entry !== latestIncomplete && !(verifiedFull && (entry.phase === 'awaiting_wallet_commit' || legacyComplete))) continue;
+    const plan = getFullRestoreJournalPlan(entry);
+    if (!plan) continue;
+    const emptyChunks = plan.scannedChunks.length - plan.matchedChunks.length;
+    if (emptyChunks > bestEmptyChunks || (emptyChunks === bestEmptyChunks && plan.scannedChunks.length > bestScannedChunks)) {
+      best = entry;
+      bestEmptyChunks = emptyChunks;
+      bestScannedChunks = plan.scannedChunks.length;
+    }
+  }
+  return best;
 }
 
 export async function getCheckpoint(walletAddress: string): Promise<ScanCheckpoint | null> {
@@ -1173,9 +1173,13 @@ export async function forceCleanSlate(walletAddress: string, keepScanId?: string
       for (const entry of entries) {
         if (entry.scanId !== keepScanId) {
           journalStore.delete(entry.scanId);
-        } else if (entry.phase === 'complete') {
-          // The native cache was lost. Keep its proof available across another close.
-          journalStore.put({ ...entry, phase: 'awaiting_wallet_commit' });
+        } else {
+          // The native cache was lost. Its empty chunks remain proven, but every
+          // positive must be replayed unless a separate native checkpoint is imported.
+          journalStore.put({
+            ...entry, ingestedChunks: [],
+            phase: entry.phase === 'complete' ? 'awaiting_wallet_commit' : entry.phase,
+          });
         }
       }
     };

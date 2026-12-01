@@ -688,6 +688,15 @@ describe('ScanJournal', () => {
       await forceCleanSlate(address, old);
       expect((await getCacheRecoveryJournal(address))?.scanId).toBe(old);
       expect(await getCheckpoint(address)).toBeNull();
+      expect((await getIncompleteJournal(address))?.ingestedChunks).toEqual([]);
+      await startScanJournal('short-replay', address, 1000, 2000, 'short-session');
+      await recordScannedChunks('short-replay', [1000], [1000], 0);
+      await recordIngestedChunks('short-replay', [1000]);
+      await completeScanJournal('short-replay', 2000, {
+        scanSucceeded: true, matchedChunks: [1000], processedChunks: [1000], spentIndexStart: 1000, spentIndexEnd: 2000,
+      });
+      expect((await getCacheRecoveryJournal(address))?.scanId).toBe(old);
+      await forceCleanSlate(address, old);
       await startScanJournal('successor', address, 0, 2150, 'retry', seed, old);
       expect((await getCacheRecoveryJournal(address))?.scannedChunks).toEqual(seed.scannedChunks);
       expect(await getIncompleteJournal(address, 'old-session')).toBeNull();
