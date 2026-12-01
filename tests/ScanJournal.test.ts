@@ -17,6 +17,8 @@ import {
   wasInterrupted,
   startScanJournal,
   completeScanJournal,
+  commitRestoreJournal,
+  getCacheRecoveryJournal,
   recordScannedChunks,
   recordIngestedChunks,
   flushPendingUpdates,
@@ -638,6 +640,40 @@ describe('ScanJournal', () => {
   // Journal Completion Tests
   // ============================================================================
   describe('completeScanJournal', () => {
+    it('keeps a verified restore resumable until the matching wallet cache commits', async () => {
+      const address = 'restore-cache-commit';
+      const scan = 'scan-at-save';
+      await startScanJournal(scan, address, 0, 2050, 'restore-session');
+      await recordScannedChunks(scan, [0, 1000, 2000], [1000], 1);
+      await recordIngestedChunks(scan, [1000]);
+      await completeScanJournal(scan, 2050, {
+        scanSucceeded: true, matchedChunks: [1000], processedChunks: [1000],
+        spentIndexStart: 0, spentIndexEnd: 2050,
+      });
+      expect((await getIncompleteJournal(address))?.phase).toBe('awaiting_wallet_commit');
+      expect(await getCheckpoint(address)).toBeNull();
+      await expect(commitRestoreJournal(scan, 'different-wallet', 2050)).rejects.toThrow(/does not match/);
+      expect(getFullRestoreJournalPlan(await getCacheRecoveryJournal(address))).toEqual({
+        walletAddress: address, scannedChunks: [0, 1000], matchedChunks: [1000],
+      });
+
+      await commitRestoreJournal(scan, address, 2040);
+      await commitRestoreJournal(scan, address, 2040);
+      expect(await getIncompleteJournal(address)).toBeNull();
+      expect(await getCheckpoint(address)).toMatchObject({
+        lastCompletedHeight: 2040, totalTransactionsFound: 1, lastCoverageManifest: { endHeight: 2040 },
+      });
+
+      // This is also the persisted shape left by an older release that closed
+      // before saving its cache. A subsequent short retry must not hide the proof.
+      await startScanJournal('new-retry', address, 0, 2050, 'retry-session');
+      await recordScannedChunks('new-retry', [0], [], 0);
+      await flushPendingUpdates();
+      expect((await getCacheRecoveryJournal(address))?.scanId).toBe(scan);
+      await pruneCheckpointCoverageFromHeight(address, 1000);
+      expect((await getCacheRecoveryJournal(address))?.scanId).toBe('new-retry');
+    });
+
     it('should mark journal as complete and update checkpoint after coverage proof passes', async () => {
       const scanId = 'scan_complete_journal';
       const walletAddress = 'salv1completed';

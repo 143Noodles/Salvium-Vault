@@ -810,6 +810,7 @@ export interface ScanResult {
   success: boolean;
   terminalState?: 'success' | 'failed' | 'cancelled' | 'repair_required';
   commitRequired?: boolean;
+  pendingWalletJournalId?: string;
   recoveryRequired?: boolean;
   matches: any[];
   matchCount: number;
@@ -3964,9 +3965,9 @@ class CSPScanService {
       emitScanTelemetry('scan.pipeline_completed', completionTelemetryContext);
       if (phase2bRan) {
         if (phase2bSucceeded && !phase2bNeedsRescan) {
-          emitScanTelemetry('scan.completed', {
+          emitScanTelemetry(restoreSessionId ? 'scan.coverage_verified' : 'scan.completed', {
             ...completionTelemetryContext,
-            journalCompleted: true,
+            journalCompleted: !restoreSessionId,
           });
         } else {
           emitScanTelemetry('scan.completion_deferred', {
@@ -3982,6 +3983,7 @@ class CSPScanService {
         success: true,
         terminalState: phase2bNeedsRescan ? 'repair_required' : 'success',
         commitRequired: true,
+        pendingWalletJournalId: restoreSessionId && !phase2bNeedsRescan ? scanId || undefined : undefined,
         recoveryRequired: phase2bNeedsRescan,
         matches: result.matches || [],
         matchCount: result.matchCount || 0,
@@ -4069,9 +4071,9 @@ class CSPScanService {
             spentIndexEnd: spentIndexEndForProof,
           });
           if (scanSucceeded && completionTelemetryContext) {
-            emitScanTelemetry('scan.completed', {
+            emitScanTelemetry(restoreSessionId ? 'scan.coverage_verified' : 'scan.completed', {
               ...completionTelemetryContext,
-              journalCompleted: true,
+              journalCompleted: !restoreSessionId,
             });
           }
         } catch (e) {

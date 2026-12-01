@@ -23,7 +23,7 @@ import {
 import { cspScanService, ScanProgress, ScanResult, clearReturnAddressCache, clearSubaddressOwnershipCache, getCachedReturnAddressCount } from './CSPScanService';
 import { encrypt, decrypt, LEGACY_PBKDF2_ITERATIONS, DEFAULT_PBKDF2_ITERATIONS } from './CryptoService';
 import { initDesktopSilentAudio } from './SilentAudio';
-import { forceCleanSlate, getCheckpoint, pruneCheckpointCoverageFromHeight } from './ScanJournal';
+import { commitRestoreJournal, forceCleanSlate, getCheckpoint, pruneCheckpointCoverageFromHeight } from './ScanJournal';
 import {
     addActiveStakeToBalance,
     clampUnlockedBalance,
@@ -3836,18 +3836,18 @@ const getDeviceMemoryBucket = (): string => {
             }
             if (!forceCleanRestoreScanRef.current && wallet.address) {
                 try {
-                    const { getIncompleteJournal, getFullRestoreJournalPlan } = await import('./ScanJournal');
-                    const incompleteJournal = await getIncompleteJournal(wallet.address);
-                    const plan = getFullRestoreJournalPlan(incompleteJournal);
-                    if (incompleteJournal && plan && plan.scannedChunks.length > 0) {
+                    const { getCacheRecoveryJournal, getFullRestoreJournalPlan } = await import('./ScanJournal');
+                    const recoveryJournal = await getCacheRecoveryJournal(wallet.address);
+                    const plan = getFullRestoreJournalPlan(recoveryJournal);
+                    if (recoveryJournal && plan && plan.scannedChunks.length > 0) {
                         cspScanService.setJournalResumePlan(plan);
                         reportClientEvent('scan.journal_resume_planned', {
                             level: 'info',
                             context: {
                                 scannedChunkCount: plan.scannedChunks.length,
                                 matchedChunkCount: plan.matchedChunks.length,
-                                journalStartHeight: incompleteJournal.startHeight || 0,
-                                journalTargetEnd: incompleteJournal.targetEndHeight || 0,
+                                journalStartHeight: recoveryJournal.startHeight || 0,
+                                journalTargetEnd: recoveryJournal.targetEndHeight || 0,
                             },
                         });
                     }
@@ -6897,6 +6897,15 @@ const getDeviceMemoryBucket = (): string => {
                     }
                     if (!safeWriteWallet(walletForStorage)) {
                         throw new Error('Could not persist wallet scan metadata');
+                    }
+                    if (shouldPersistScanState && result.pendingWalletJournalId) {
+                        await commitRestoreJournal(result.pendingWalletJournalId, scanWalletAddress, provenNetworkHeight);
+                        reportClientEvent('scan.completed', {
+                            context: {
+                                journalCompleted: true, walletHeight: provenNetworkHeight,
+                                scanWindowStart: actualStartHeight, scanWindowEnd: networkHeight,
+                            },
+                        });
                     }
                     scanCommitResult = {
                         terminalState: shouldPersistScanState ? 'success' : 'repair_required',

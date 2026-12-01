@@ -29,7 +29,7 @@ export interface ScanJournalEntry {
   rescanAttempts?: Record<number, number>;
   coverageManifest?: ScanCoverageManifest;
   lastUpdateTimestamp: number;
-  phase: 'phase1' | 'phase2' | 'complete';
+  phase: 'phase1' | 'phase2' | 'awaiting_wallet_commit' | 'complete';
   transactionsFound: number;
   errorCount: number;
   lastError?: string;
@@ -481,6 +481,94 @@ function installScanJournalLifecycleFlush(): void {
 
 installScanJournalLifecycleFlush();
 
+function writeCompletedJournal(
+  journalStore: IDBObjectStore, checkpointStore: IDBObjectStore, journal: ScanJournalEntry, finalHeight: number
+): void {
+  journal.phase = 'complete';
+  journal.lastUpdateTimestamp = Date.now();
+  journalStore.put(journal);
+
+  const getCheckpointRequest = checkpointStore.get(journal.walletAddress);
+
+  getCheckpointRequest.onsuccess = () => {
+    const existing = getCheckpointRequest.result as ScanCheckpoint | undefined;
+
+    const mergedScannedChunks = new Set([
+      ...(existing?.scannedChunks || []),
+      ...journal.scannedChunks
+    ]);
+
+    // Never regress the durable checkpoint height: a stale/second-tab completion must not lower it below what was committed.
+    const safeExistingHeight = Number.isFinite(existing?.lastCompletedHeight)
+      ? Math.max(0, existing!.lastCompletedHeight)
+      : 0;
+    const nextCompletedHeight = Math.max(safeExistingHeight, Math.max(0, finalHeight));
+
+    const checkpoint: ScanCheckpoint = {
+      walletAddress: journal.walletAddress,
+      lastCompletedScanId: journal.scanId,
+      lastCompletedHeight: nextCompletedHeight,
+      lastCompletedTimestamp: Date.now(),
+      scannedChunks: Array.from(mergedScannedChunks),
+      totalTransactionsFound: (existing?.totalTransactionsFound || 0) + journal.transactionsFound,
+      lastProcessedStakeReturnHeight: existing?.lastProcessedStakeReturnHeight || 0,
+      lastPhase3Issue: existing?.lastPhase3Issue,
+      lastPhase3IssueTimestamp: existing?.lastPhase3IssueTimestamp,
+      lastCoverageManifest: journal.coverageManifest,
+    };
+
+    checkpointStore.put(checkpoint);
+  };
+}
+
+// Coverage can finish before the native wallet export. Only the wallet that saved
+// that export can promote its prepared journal to a durable sync checkpoint.
+export async function commitRestoreJournal(scanId: string, walletAddress: string, savedHeight: number): Promise<void> {
+  const tx = await openJournalTransaction([JOURNAL_STORE, CHECKPOINT_STORE], 'readwrite');
+  return new Promise((resolve, reject) => {
+    const store = tx.objectStore(JOURNAL_STORE);
+    const request = store.get(scanId);
+    let error: Error | undefined;
+    request.onsuccess = () => {
+      const journal = request.result as ScanJournalEntry | undefined;
+      if (!journal?.restoreSessionId || journal.walletAddress !== walletAddress ||
+          !journal.coverageManifest || !Number.isSafeInteger(savedHeight) || savedHeight < journal.startHeight) {
+        error = new Error('Saved wallet does not match the restore journal');
+        tx.abort();
+        return;
+      }
+      if (journal.phase === 'complete') return;
+      if (journal.phase !== 'awaiting_wallet_commit') {
+        error = new Error('Restore journal is missing its completed coverage proof');
+        tx.abort();
+        return;
+      }
+      const manifest = journal.coverageManifest;
+      const endHeight = Math.min(savedHeight, manifest.endHeight);
+      if (endHeight < manifest.endHeight) {
+        // The daemon may be ahead of the indexed tail. Reopen must retry that tail.
+        const covered = (chunk: number) => chunk < endHeight;
+        journal.targetEndHeight = endHeight;
+        journal.scannedChunks = journal.scannedChunks.filter(covered);
+        journal.matchedChunks = journal.matchedChunks.filter(covered);
+        journal.ingestedChunks = journal.ingestedChunks.filter(covered);
+        journal.coverageManifest = {
+          ...manifest, endHeight,
+          expectedChunks: manifest.expectedChunks.filter(covered),
+          scannedChunks: manifest.scannedChunks.filter(covered),
+          matchedChunks: manifest.matchedChunks.filter(covered),
+          ingestedChunks: manifest.ingestedChunks.filter(covered),
+          spentIndexEnd: Math.min(manifest.spentIndexEnd, endHeight),
+        };
+      }
+      writeCompletedJournal(store, tx.objectStore(CHECKPOINT_STORE), journal, endHeight);
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(error || tx.error || new Error('Restore journal commit aborted'));
+  });
+}
+
 export async function completeScanJournal(
   scanId: string,
   finalHeight: number,
@@ -495,6 +583,7 @@ export async function completeScanJournal(
     const journalStore = tx.objectStore(JOURNAL_STORE);
     const checkpointStore = tx.objectStore(CHECKPOINT_STORE);
     let completionProofError: Error | null = null;
+    let awaitingWalletCommit = false;
 
     const abortCompletion = (reason: string) => {
       completionProofError = new Error(`Scan completion proof failed: ${reason}`);
@@ -509,6 +598,8 @@ export async function completeScanJournal(
         resolve();
         return;
       }
+
+      if (journal.phase === 'complete') return;
 
       if ((journal.inProgressChunks || []).length > 0) {
         abortCompletion(`chunks still in progress: ${(journal.inProgressChunks || []).slice(0, 10).join(', ')}`);
@@ -548,45 +639,19 @@ export async function completeScanJournal(
         return;
       }
 
-      journal.phase = 'complete';
-      journal.lastUpdateTimestamp = Date.now();
-      journalStore.put(journal);
-
-      const getCheckpointRequest = checkpointStore.get(journal.walletAddress);
-
-      getCheckpointRequest.onsuccess = () => {
-        const existing = getCheckpointRequest.result as ScanCheckpoint | undefined;
-
-        const mergedScannedChunks = new Set([
-          ...(existing?.scannedChunks || []),
-          ...journal.scannedChunks
-        ]);
-
-        // Never regress the durable checkpoint height: a stale/second-tab completion must not lower it below what was committed.
-        const safeExistingHeight = Number.isFinite(existing?.lastCompletedHeight)
-          ? Math.max(0, existing!.lastCompletedHeight)
-          : 0;
-        const nextCompletedHeight = Math.max(safeExistingHeight, Math.max(0, finalHeight));
-
-        const checkpoint: ScanCheckpoint = {
-          walletAddress: journal.walletAddress,
-          lastCompletedScanId: scanId,
-          lastCompletedHeight: nextCompletedHeight,
-          lastCompletedTimestamp: Date.now(),
-          scannedChunks: Array.from(mergedScannedChunks),
-          totalTransactionsFound: (existing?.totalTransactionsFound || 0) + journal.transactionsFound,
-          lastProcessedStakeReturnHeight: existing?.lastProcessedStakeReturnHeight || 0,
-          lastPhase3Issue: existing?.lastPhase3Issue,
-          lastPhase3IssueTimestamp: existing?.lastPhase3IssueTimestamp,
-          lastCoverageManifest: journal.coverageManifest,
-        };
-
-        checkpointStore.put(checkpoint);
-      };
+      if (journal.restoreSessionId) {
+        awaitingWalletCommit = true;
+        journal.phase = 'awaiting_wallet_commit';
+        journal.lastUpdateTimestamp = Date.now();
+        journalStore.put(journal);
+      } else {
+        writeCompletedJournal(journalStore, checkpointStore, journal, finalHeight);
+      }
     };
 
     tx.oncomplete = () => {
-      reportTaskEvent('completed', 'scan.journal', 'complete', 'ScanJournal', {
+      reportTaskEvent(awaitingWalletCommit ? 'stage' : 'completed', 'scan.journal',
+        awaitingWalletCommit ? 'awaiting_wallet_commit' : 'complete', 'ScanJournal', {
         finalRestoreHeight: finalHeight,
       });
       resolve();
@@ -644,6 +709,26 @@ export async function getIncompleteJournal(walletAddress: string, restoreSession
       reject(request.error);
     };
   });
+}
+
+// Older releases published the full-scan checkpoint before saving the native
+// cache. Reuse its verified empty chunks when rebuilding a missing cache.
+export async function getCacheRecoveryJournal(walletAddress: string): Promise<ScanJournalEntry | null> {
+  const [incomplete, checkpoint] = await Promise.all([getIncompleteJournal(walletAddress), getCheckpoint(walletAddress)]);
+  if (!checkpoint?.lastCompletedScanId || checkpoint.lastCoverageManifest?.startHeight !== 0) return incomplete;
+  const tx = await openJournalTransaction(JOURNAL_STORE, 'readonly');
+  const completed = await new Promise<ScanJournalEntry | undefined>((resolve, reject) => {
+    const request = tx.objectStore(JOURNAL_STORE).get(checkpoint.lastCompletedScanId);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  if (!completed?.restoreSessionId || completed.phase !== 'complete' || completed.walletAddress !== walletAddress ||
+      completed.startHeight !== 0 || completed.coverageManifest?.endHeight !== completed.targetEndHeight ||
+      completed.targetEndHeight !== checkpoint.lastCoverageManifest.endHeight ||
+      completed.targetEndHeight > checkpoint.lastCompletedHeight) return incomplete;
+  const completedCount = getFullRestoreJournalPlan(completed)?.scannedChunks.length ?? 0;
+  const incompleteCount = getFullRestoreJournalPlan(incomplete)?.scannedChunks.length ?? 0;
+  return completedCount > incompleteCount ? completed : incomplete;
 }
 
 export async function getCheckpoint(walletAddress: string): Promise<ScanCheckpoint | null> {
