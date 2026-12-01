@@ -18,9 +18,9 @@ describe('desktop package security policy', () => {
     expect(JSON.stringify(desktopPackage)).not.toContain('AppImage');
     expect(JSON.stringify(desktopPackage)).not.toContain('--no-sandbox');
     expect(desktopPackage.dependencies).toMatchObject({
-      axios: '1.18.1',
+      axios: '1.21.1',
       cors: '2.8.5',
-      express: '4.22.2',
+      express: '4.22.3',
       tar: '7.5.22',
     });
   });
