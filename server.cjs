@@ -2579,16 +2579,18 @@ async function checkForNewBlocks() {
 async function validateCspChunkBlockHash(startHeight, endHeight) {
     // Reorgs only rewrite recent blocks (and the realtime watcher invalidates those CSP chunks), so skip the per-chunk header RPC far below the reorg window; validate only within it (or if tip unknown).
     const REORG_VALIDATION_WINDOW = 100;
-    if (lastKnownHeight > 0 && endHeight < lastKnownHeight - REORG_VALIDATION_WINDOW) {
+    // Cache initialization may finish before the delayed block watcher starts.
+    const knownChainHeight = lastKnownHeight || Number(cacheStats.chainHeight || 0);
+    if (knownChainHeight > 0 && endHeight < knownChainHeight - REORG_VALIDATION_WINDOW) {
         return true;
     }
     try {
-        const response = await axios.post(pickDaemonNode() + '/json_rpc', {
-            jsonrpc: '2.0',
-            id: '0',
-            method: 'get_block_header_by_height',
-            params: { height: endHeight }
-        }, { timeout: 5000 });
+        const response = await requestDaemonRpc({
+            method: 'POST',
+            url: pickDaemonNode() + '/json_rpc',
+            data: { jsonrpc: '2.0', id: '0', method: 'get_block_header_by_height', params: { height: endHeight } },
+            timeout: 5000,
+        });
 
         if (!response.data?.result?.block_header?.hash) {
             return true;

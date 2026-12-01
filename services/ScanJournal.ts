@@ -210,7 +210,9 @@ export async function startScanJournal(
   walletAddress: string,
   startHeight: number,
   targetEndHeight: number,
-  restoreSessionId?: string
+  restoreSessionId?: string,
+  seed?: Pick<ScanJournalEntry, 'scannedChunks' | 'matchedChunks' | 'ingestedChunks'> | null,
+  previousScanId?: string
 ): Promise<ScanJournalEntry> {
   reportTaskEvent('started', 'scan.journal', 'start', 'ScanJournal', {
     scanRangeBlocks: Math.max(0, targetEndHeight - startHeight),
@@ -223,10 +225,10 @@ export async function startScanJournal(
     walletAddress,
     startHeight,
     targetEndHeight,
-    scannedChunks: [],
-    ingestedChunks: [],
+    scannedChunks: seed?.scannedChunks || [],
+    ingestedChunks: seed?.ingestedChunks || [],
     inProgressChunks: [],
-    matchedChunks: [],
+    matchedChunks: seed?.matchedChunks || [],
     coverageManifest: undefined,
     lastUpdateTimestamp: Date.now(),
     phase: 'phase1',
@@ -245,7 +247,14 @@ export async function startScanJournal(
       }, 'warn', request.error?.message || 'journal start write failed');
       reject(request.error);
     };
-    request.onsuccess = () => {
+    if (seed && previousScanId && previousScanId !== scanId) {
+      const previous = store.get(previousScanId);
+      previous.onsuccess = () => {
+        if (previous.result?.walletAddress === walletAddress) store.delete(previousScanId);
+      };
+    }
+    tx.onabort = () => reject(tx.error || new Error('Restore journal handoff aborted'));
+    tx.oncomplete = () => {
       reportTaskEvent('completed', 'scan.journal', 'started', 'ScanJournal');
       resolve(entry);
     };
@@ -1148,7 +1157,7 @@ export async function wasInterrupted(walletAddress: string): Promise<{
   return { interrupted: false, inProgressChunks: [] };
 }
 
-export async function forceCleanSlate(walletAddress: string): Promise<void> {
+export async function forceCleanSlate(walletAddress: string, keepScanId?: string): Promise<void> {
   DEBUG && debugWarn(`[ScanJournal] Forcing clean slate for wallet ${walletAddress.substring(0, 16)}...`);
 
   const tx = await openJournalTransaction([JOURNAL_STORE, CHECKPOINT_STORE], 'readwrite');
@@ -1162,7 +1171,12 @@ export async function forceCleanSlate(walletAddress: string): Promise<void> {
     request.onsuccess = () => {
       const entries = request.result as ScanJournalEntry[];
       for (const entry of entries) {
-        journalStore.delete(entry.scanId);
+        if (entry.scanId !== keepScanId) {
+          journalStore.delete(entry.scanId);
+        } else if (entry.phase === 'complete') {
+          // The native cache was lost. Keep its proof available across another close.
+          journalStore.put({ ...entry, phase: 'awaiting_wallet_commit' });
+        }
       }
     };
 

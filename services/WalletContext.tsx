@@ -1464,7 +1464,7 @@ export const WalletProvider: React.FC<WalletProviderProps> = ({ children }) => {
     const manualFullRescanModeRef = React.useRef(false);
     const autoIntegrityRecoveryInFlightRef = React.useRef(false);
     const returnedTransferRepairAttemptedRef = React.useRef(false);
-    const rescanWalletRef = React.useRef<(() => Promise<void>) | undefined>(undefined);
+    const rescanWalletRef = React.useRef<((recovery?: 'missing-cache') => Promise<void>) | undefined>(undefined);
     const unlockBootstrapInFlightRef = React.useRef(false);
     const scanRequestsSuspendedRef = React.useRef(false);
     const uiProgressReceivedCountRef = React.useRef(0);
@@ -3453,7 +3453,7 @@ const getDeviceMemoryBucket = (): string => {
             await Promise.allSettled([
                 ...deletePromises,
                 ...(preserveDurableWalletState ? [] : [walletStateService.clear(walletAddress)]),
-                forceCleanSlate(walletAddress),
+                forceCleanSlate(walletAddress, preserveDurableWalletState ? cspScanService.getJournalResumeSource(walletAddress) : undefined),
                 clearReturnAddressCache(),
                 clearSubaddressOwnershipCache(),
             ]);
@@ -3840,7 +3840,7 @@ const getDeviceMemoryBucket = (): string => {
                     const recoveryJournal = await getCacheRecoveryJournal(wallet.address);
                     const plan = getFullRestoreJournalPlan(recoveryJournal);
                     if (recoveryJournal && plan && plan.scannedChunks.length > 0) {
-                        cspScanService.setJournalResumePlan(plan);
+                        cspScanService.setJournalResumePlan(plan, recoveryJournal.scanId);
                         reportClientEvent('scan.journal_resume_planned', {
                             level: 'info',
                             context: {
@@ -4921,7 +4921,7 @@ const getDeviceMemoryBucket = (): string => {
                 });
                 needsFullRescanRef.current = false;
                 autoIntegrityRecoveryInFlightRef.current = true;
-                void rescanWalletRef.current().finally(() => {
+                void rescanWalletRef.current(cacheMissingRequiresFullScan && !forceCleanRestoreScan ? 'missing-cache' : undefined).finally(() => {
                     autoIntegrityRecoveryInFlightRef.current = false;
                 });
             }, 150);
@@ -8134,7 +8134,8 @@ const getDeviceMemoryBucket = (): string => {
     // password are already in memory (i.e. the wallet is fully unlocked this session).
     const canRescanWithoutPassword = () => !!(sessionSeedRef.current && sessionPasswordRef.current);
 
-    const rescanWallet = async () => {
+    const rescanWallet = async (recovery?: 'missing-cache') => {
+        if (recovery !== 'missing-cache') cspScanService.setJournalResumePlan(null);
         const mnemonic = sessionSeedRef.current;
         if (!mnemonic) {
             throw new Error('Wallet must be unlocked before rescanning');

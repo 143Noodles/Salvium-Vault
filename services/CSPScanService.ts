@@ -1821,27 +1821,16 @@ class CSPScanService {
         usePreciseRuns = !!resumeChunkOverride && resumeChunkOverride.length > 0;
         await this.hydrateIncrementalState(walletAddressForJournal);
 
+        const seedCoverage = usePreciseRuns ? resumeSeedCoverage : null;
+        // Publish the proven prefix and replace its source in one transaction, so
+        // closing during unlock cannot leave either an empty or a missing journal.
         await startScanJournal(
-          scanId,
-          walletAddressForJournal,
-          startHeight,
-          endHeight,
-          restoreSessionId
+          scanId, walletAddressForJournal, startHeight, endHeight, restoreSessionId,
+          seedCoverage, plan?.sourceScanId
         );
 
-        const seedCoverage = resumeSeedCoverage;
-        if (seedCoverage && usePreciseRuns) {
-          await recordScannedChunks(scanId, seedCoverage.scannedChunks, seedCoverage.matchedChunks, 0);
-          const seedIngested = seedCoverage.ingestedChunks || [];
-          if (seedIngested.length > 0) {
-            // Checkpoint-covered chunks: their outputs were imported with the checkpoint
-            // cache, so they are already "ingested" for this scan. The journal record
-            // satisfies the matched-chunks-ingested completion proof; the service set
-            // makes later targeted-rescan passes treat them as verified no-ops.
-            await recordIngestedChunks(scanId, seedIngested);
-            for (const chunk of seedIngested) this.ingestedChunksThisRestore.add(chunk);
-          }
-          await flushPendingUpdates();
+        if (seedCoverage) {
+          for (const chunk of seedCoverage.ingestedChunks || []) this.ingestedChunksThisRestore.add(chunk);
           reportClientEvent('scan.journal_resume_seeded', {
             level: 'info',
             message: `Seeded ${seedCoverage.scannedChunks.length} chunk(s) of prior coverage into resumed scan`,
@@ -4512,11 +4501,15 @@ class CSPScanService {
   // goes through a full wallet reset + seed restore, so context-level routing
   // could never see it). Gap chunks are skipped; matched chunks re-scan so their
   // outputs re-ingest; the seeded journal keeps the [0, tip] coverage proof valid.
-  private journalResumePlan: { walletAddress: string; scannedChunks: number[]; matchedChunks: number[] } | null = null;
+  private journalResumePlan: { sourceScanId?: string; walletAddress: string; scannedChunks: number[]; matchedChunks: number[] } | null = null;
 
-  setJournalResumePlan(plan: { walletAddress: string; scannedChunks: number[]; matchedChunks: number[] } | null): void {
+  getJournalResumeSource(walletAddress: string): string | undefined {
+    return this.journalResumePlan?.walletAddress === walletAddress ? this.journalResumePlan.sourceScanId : undefined;
+  }
+
+  setJournalResumePlan(plan: { walletAddress: string; scannedChunks: number[]; matchedChunks: number[] } | null, sourceScanId?: string): void {
     this.journalResumePlan = (plan && plan.walletAddress && Array.isArray(plan.scannedChunks) && plan.scannedChunks.length > 0)
-      ? { walletAddress: plan.walletAddress, scannedChunks: [...plan.scannedChunks], matchedChunks: [...(plan.matchedChunks || [])] }
+      ? { sourceScanId, walletAddress: plan.walletAddress, scannedChunks: [...plan.scannedChunks], matchedChunks: [...(plan.matchedChunks || [])] }
       : null;
   }
 

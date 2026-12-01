@@ -674,6 +674,27 @@ describe('ScanJournal', () => {
       expect((await getCacheRecoveryJournal(address))?.scanId).toBe('new-retry');
     });
 
+    it('preserves the old journal until the replacement has its verified chunks', async () => {
+      const address = 'interrupted-twice';
+      const old = 'verified-scan';
+      const seed = { scannedChunks: [0, 1000], matchedChunks: [1000], ingestedChunks: [] };
+      await startScanJournal(old, address, 0, 2000, 'old-session');
+      await recordScannedChunks(old, seed.scannedChunks, seed.matchedChunks);
+      await recordIngestedChunks(old, [1000]);
+      await completeScanJournal(old, 2000, {
+        scanSucceeded: true, matchedChunks: [1000], processedChunks: [1000], spentIndexStart: 0, spentIndexEnd: 2000,
+      });
+      await commitRestoreJournal(old, address, 2000);
+      await forceCleanSlate(address, old);
+      expect((await getCacheRecoveryJournal(address))?.scanId).toBe(old);
+      expect(await getCheckpoint(address)).toBeNull();
+      await startScanJournal('successor', address, 0, 2150, 'retry', seed, old);
+      expect((await getCacheRecoveryJournal(address))?.scannedChunks).toEqual(seed.scannedChunks);
+      expect(await getIncompleteJournal(address, 'old-session')).toBeNull();
+      await forceCleanSlate(address);
+      expect(await getCacheRecoveryJournal(address)).toBeNull();
+    });
+
     it('should mark journal as complete and update checkpoint after coverage proof passes', async () => {
       const scanId = 'scan_complete_journal';
       const walletAddress = 'salv1completed';
