@@ -1,3 +1,5 @@
+import { getVaultModeFromCookie } from '../utils/vaultNetwork';
+import { readWalletPreparationJson, WalletPreparationInterrupted, WALLET_PREPARATION_TIMEOUT_MS } from '../utils/walletPreparationRead';
 import { debugLog, debugWarn } from '../utils/debug';
 
 import {
@@ -1464,6 +1466,10 @@ export class WalletService {
   private walletGeneration = 0;
   private daemonAddress: string = DEFAULT_DAEMON;
   private network: 'mainnet' | 'testnet' | 'stagenet' = 'mainnet';
+  private scanNetworkConfig?: {
+    scope: string; readAt: number;
+    config: { network: string; disableStakeFilter?: boolean; forceSingleChunkScan?: boolean; cspCacheEpoch?: string };
+  };
   private wasmAssetVersion: string = WASM_CACHE_VERSION;
   private _tokenInfoMemCache: Map<string, Record<string, unknown>> | null = null;
 
@@ -1793,16 +1799,41 @@ export class WalletService {
     return this.network === 'mainnet' || this.network === 'testnet' || this.network === 'stagenet';
   }
 
+  async getScanNetworkConfig() {
+    const url = resolveApiUrl('/api/network');
+    const scope = JSON.stringify([url, getVaultModeFromCookie(document.cookie)]);
+    if (this.scanNetworkConfig?.scope === scope && Date.now() - this.scanNetworkConfig.readAt < 60_000) {
+      return this.scanNetworkConfig.config;
+    }
+    const load = async (endpoint: string) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const response = await fetch(endpoint, { signal: controller.signal });
+        if (!response.ok) throw new Error(`Network configuration HTTP ${response.status}`);
+        const config = await response.json();
+        if (!['mainnet', 'testnet', 'stagenet'].includes(config?.network)) throw new Error('Invalid wallet network');
+        return config;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    let config;
+    try {
+      config = await load(url);
+    } catch {
+      // Both routes serve the same selected network; this also works behind a /vault mount.
+      config = await load(resolveApiUrl('/vault/api/network'));
+    }
+    this.scanNetworkConfig = { scope, readAt: Date.now(), config };
+    return config;
+  }
+
   private async loadNetworkConfig(): Promise<void> {
     try {
-      const resp = await fetchWithTimeout('/api/network', { method: 'GET' }, 5000);
-      if (!resp.ok) return;
-      const data = await resp.json();
-      const net = String(data?.network || '').toLowerCase();
-      if (net === 'mainnet' || net === 'testnet' || net === 'stagenet') {
-        this.network = net;
-      }
-    } catch {
+      this.network = (await this.getScanNetworkConfig()).network;
+    } catch (error) {
+      reportClientEvent('wallet.network_config_unavailable', { level: 'warn', message: String(error) });
     }
   }
 
@@ -2727,29 +2758,29 @@ export class WalletService {
     return indices;
   }
 
-  private async fetchOutputDistributionCount(assetType: string): Promise<number | null> {
+  private async fetchOutputDistributionCount(assetType: string, deadline?: number): Promise<number | null> {
     try {
-      const response = await fetch('/api/wallet/get_output_count', {
+      const { response, data: resultData } = await readWalletPreparationJson('/api/wallet/get_output_count', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           asset_type: assetType,
         }),
-      });
+      }, deadline);
 
       if (response.ok) {
-        const resultData = await response.json();
         const count = Number(resultData?.count || 0);
         if (Number.isFinite(count) && count > 0) {
           this.cacheOutputDistributionCount(assetType, count);
           return count;
         }
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof WalletPreparationInterrupted) throw error;
     }
 
     try {
-      const response = await fetch('/api/wallet/get_output_distribution', {
+      const { response, data: resultData } = await readWalletPreparationJson('/api/wallet/get_output_distribution', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2759,25 +2790,25 @@ export class WalletService {
           to_height: 0,
           asset_type: assetType,
         }),
-      });
+      }, deadline);
 
       if (!response.ok) return null;
-      const resultData = await response.json();
       const count = this.readOutputDistributionCount(resultData);
       this.cacheOutputDistributionCount(assetType, count);
       return count;
-    } catch {
+    } catch (error) {
+      if (error instanceof WalletPreparationInterrupted) throw error;
       return null;
     }
   }
 
-  private readOutputDistributionCount(resultData: any): number | null {
+  private readOutputDistributionCount(resultData: any, cumulative = false): number | null {
     const dist = resultData?.distributions?.[0];
     const values = Array.isArray(dist?.distribution) ? dist.distribution : [];
-    const summed = values.reduce((sum: number, value: unknown) => sum + (Number(value) || 0), 0);
-    const last = Number(values[values.length - 1] || 0);
+    const total = cumulative ? Number(values[values.length - 1] || 0)
+      : values.reduce((sum: number, value: unknown) => sum + (Number(value) || 0), 0);
     const spendable = Number(dist?.num_spendable_global_outs || dist?.data?.num_spendable_global_outs || 0);
-    const count = Math.max(summed, last, spendable);
+    const count = Math.max(total, spendable);
     return Number.isFinite(count) && count > 0 ? count : null;
   }
 
@@ -3291,13 +3322,17 @@ export class WalletService {
     return this.sendTransaction(address, amount, priority, undefined, false, assetType);
   }
 
+  private walletLookupError(payload: any): { error: string; reason: string } {
+    return {
+      error: typeof payload?.error === 'string' ? payload.error : '',
+      reason: typeof payload?.reason === 'string' ? payload.reason : '',
+    };
+  }
+
   private async readSafeErrorPayload(response: Response): Promise<{ error: string; reason: string }> {
     try {
       const payload = await response.clone().json();
-      return {
-        error: typeof payload?.error === 'string' ? payload.error : '',
-        reason: typeof payload?.reason === 'string' ? payload.reason : '',
-      };
+      return this.walletLookupError(payload);
     } catch {
       return { error: '', reason: '' };
     }
@@ -3449,6 +3484,7 @@ export class WalletService {
     paymentId?: string
   ): Promise<SentTransactionDetails> {
     const startedAt = performance.now();
+    const deadline = Date.now() + WALLET_PREPARATION_TIMEOUT_MS;
     await this.engineCallOptional('clear_http_cache');
 
     const amountAtomic = amountAtomicOverride
@@ -3490,7 +3526,7 @@ export class WalletService {
 
       if (isTokenAssetSend) {
         tokenOutputCount = this.getCachedOutputDistributionCount(decoyAssetType)
-          ?? await this.fetchOutputDistributionCount(decoyAssetType);
+          ?? await this.fetchOutputDistributionCount(decoyAssetType, deadline);
         if (tokenOutputCount !== null && tokenOutputCount <= MIXIN) {
           sendMixin = 0;
           shouldPrefetchRandomDecoys = false;
@@ -3510,12 +3546,12 @@ export class WalletService {
         sendStage: 'rpc_injection',
       });
       if (isTokenAssetSend && sendMixin === 0 && tokenOutputCount !== null) {
-        await this.injectJsonRpcResponses(decoyAssetType, { compactOutputCount: tokenOutputCount });
+        await this.injectJsonRpcResponses(decoyAssetType, { compactOutputCount: tokenOutputCount, deadline });
       } else {
-        await this.injectJsonRpcResponses(decoyAssetType);
+        await this.injectJsonRpcResponses(decoyAssetType, { deadline });
       }
       if (requestedAssetType && !this.isBaseAssetType(decoyAssetType)) {
-        await this.injectJsonRpcResponses('SAL1');
+        await this.injectJsonRpcResponses('SAL1', { deadline });
       }
       reportAssetDiagnostic('asset.send_rpc_injection_completed', {
         tokenShape: getTokenShape(requestedAssetType || 'SAL1'),
@@ -3541,7 +3577,7 @@ export class WalletService {
           endpoint: '/api/wallet/get_random_outs',
           sendStage: 'random_decoys',
         });
-        const response = await fetch('/api/wallet/get_random_outs', {
+        const { response, data: outsData } = await readWalletPreparationJson('/api/wallet/get_random_outs', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -3549,17 +3585,10 @@ export class WalletService {
             amounts: Array(INPUTS_ESTIMATE).fill(0),
             asset_type: decoyAssetType
           })
-        });
+        }, deadline);
 
         if (!response.ok) {
-          let serverError = '';
-          let serverReason = '';
-          try {
-            const errorPayload = await response.clone().json();
-            serverError = typeof errorPayload?.error === 'string' ? errorPayload.error : '';
-            serverReason = typeof errorPayload?.reason === 'string' ? errorPayload.reason : '';
-          } catch {
-          }
+          const { error: serverError, reason: serverReason } = this.walletLookupError(outsData);
           const isLowTokenOutputPool =
             isTokenAssetSend &&
             response.status === 409 &&
@@ -3588,7 +3617,6 @@ export class WalletService {
         }
 
         if (shouldPrefetchRandomDecoys) {
-          const outsData = await response.json();
           if (outsData.status !== 'OK') {
             reportAssetDiagnostic('asset.send_decoys_failed', {
               tokenShape: getTokenShape(requestedAssetType || decoyAssetType),
@@ -4468,7 +4496,7 @@ export class WalletService {
         stage: 'decoy_fetch',
         component: 'WalletService',
       });
-      const response = await fetch('/api/wallet/get_random_outs', {
+      const { response, data: outsData } = await readWalletPreparationJson('/api/wallet/get_random_outs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -4478,7 +4506,7 @@ export class WalletService {
       });
 
       if (!response.ok) {
-        const { error: serverError, reason: serverReason } = await this.readSafeErrorPayload(response);
+        const { error: serverError, reason: serverReason } = this.walletLookupError(outsData);
         reportAssetDiagnostic('task.failed', {
           task: 'staking.transaction',
           stage: 'decoy_fetch',
@@ -4489,8 +4517,6 @@ export class WalletService {
         }, 'warn', serverError || serverReason || response.statusText);
         throw new Error(`Failed to fetch random outputs: ${serverError || serverReason || `${response.status} ${response.statusText}`}`);
       }
-
-      const outsData = await response.json();
       if (outsData.status !== 'OK') {
         reportAssetDiagnostic('task.failed', {
           task: 'staking.transaction',
@@ -4803,7 +4829,7 @@ export class WalletService {
     try {
       await this.injectJsonRpcResponses();
 
-      const response = await fetch('/api/wallet/get_random_outs', {
+      const { response, data: outsData } = await readWalletPreparationJson('/api/wallet/get_random_outs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -4813,11 +4839,9 @@ export class WalletService {
       });
 
       if (!response.ok) {
-        const { error: serverError, reason: serverReason } = await this.readSafeErrorPayload(response);
+        const { error: serverError, reason: serverReason } = this.walletLookupError(outsData);
         throw new Error(`Failed to fetch random outputs: ${serverError || serverReason || `${response.status} ${response.statusText}`}`);
       }
-
-      const outsData = await response.json();
       if (outsData.status !== 'OK') {
         throw new Error(`Server error fetching outputs: ${outsData.error || 'Unknown error'}`);
       }
@@ -5166,7 +5190,7 @@ export class WalletService {
         stage: 'decoy_fetch',
         component: 'WalletService',
       });
-      const response = await fetch('/api/wallet/get_random_outs', {
+      const { response, data: outsData } = await readWalletPreparationJson('/api/wallet/get_random_outs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -5176,7 +5200,7 @@ export class WalletService {
       });
 
       if (!response.ok) {
-        const { error: serverError, reason: serverReason } = await this.readSafeErrorPayload(response);
+        const { error: serverError, reason: serverReason } = this.walletLookupError(outsData);
         reportAssetDiagnostic('task.failed', {
           task: 'return.transaction',
           stage: 'decoy_fetch',
@@ -5187,8 +5211,6 @@ export class WalletService {
         }, 'warn', serverError || serverReason || response.statusText);
         throw new Error(`Failed to fetch random outputs: ${serverError || serverReason || `${response.status} ${response.statusText}`}`);
       }
-
-      const outsData = await response.json();
       if (outsData.status !== 'OK') {
         reportAssetDiagnostic('task.failed', {
           task: 'return.transaction',
@@ -5490,7 +5512,7 @@ export class WalletService {
 
     await this.injectJsonRpcResponses();
 
-    const response = await fetch('/api/wallet/get_random_outs', {
+    const { response, data: outsData } = await readWalletPreparationJson('/api/wallet/get_random_outs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -5500,15 +5522,13 @@ export class WalletService {
     });
 
     if (!response.ok) {
-      const { error: serverError, reason: serverReason } = await this.readSafeErrorPayload(response);
+      const { error: serverError, reason: serverReason } = this.walletLookupError(outsData);
       reportAssetDiagnostic('asset.create_token_decoys_failed', {
         httpStatus: response.status,
         reason: serverReason || (response.status === 504 ? 'timeout' : 'http_error'),
       }, 'warn', serverError || serverReason || response.statusText);
       throw new Error(`Failed to fetch random outputs: ${serverError || serverReason || `${response.status} ${response.statusText}`}`);
     }
-
-    const outsData = await response.json();
     if (outsData.status !== 'OK') {
       reportAssetDiagnostic('asset.create_token_decoys_failed', {
         status: String(outsData.status || ''),
@@ -5775,7 +5795,7 @@ export class WalletService {
     // hydration pipeline (incl. O(wallet) self-heal passes) on EVERY stake/sweep/return.
     await this.hydrateRuntimeFullTxContext();
 
-    const response = await fetch('/api/wallet/get_random_outs', {
+    const { response, data: outsData } = await readWalletPreparationJson('/api/wallet/get_random_outs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -5786,11 +5806,9 @@ export class WalletService {
     });
 
     if (!response.ok) {
-      const { error: serverError, reason: serverReason } = await this.readSafeErrorPayload(response);
+      const { error: serverError, reason: serverReason } = this.walletLookupError(outsData);
       throw new Error(`Failed to fetch random outputs: ${serverError || serverReason || `${response.status} ${response.statusText}`}`);
     }
-
-    const outsData = await response.json();
     if (outsData.status !== 'OK') {
       throw new Error(`Server error fetching outputs: ${outsData.error || 'Unknown error'}`);
     }
@@ -6512,9 +6530,9 @@ export class WalletService {
   // upstream connection: one failed fetch used to be silently swallowed and the
   // WASM later threw a raw "no connection to daemon" mid-send. Retry the
   // critical reads briefly before giving up.
-  private async fetchRpcWithRetry(method: string, params: any = {}, attempts = 3): Promise<any> {
+  private async fetchRpcWithRetry(method: string, params: any, deadline: number, attempts = 3): Promise<any> {
     for (let attempt = 1; attempt <= attempts; attempt++) {
-      const result = await this.fetchRpc(method, params);
+      const result = await this.fetchRpc(method, params, deadline);
       if (result) return result;
       if (attempt < attempts) {
         await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
@@ -6523,9 +6541,9 @@ export class WalletService {
     return null;
   }
 
-  private async fetchRpc(method: string, params: any = {}): Promise<any> {
+  private async fetchRpc(method: string, params: any = {}, deadline?: number): Promise<any> {
     try {
-      const response = await fetch('/api/wallet-rpc/json_rpc', {
+      const init = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -6534,19 +6552,22 @@ export class WalletService {
           method: method,
           params: params
         })
-      });
+      };
+      const { response, data } = deadline === undefined
+        ? await fetch('/api/wallet-rpc/json_rpc', init).then(async response => ({ response, data: await response.json() }))
+        : await readWalletPreparationJson('/api/wallet-rpc/json_rpc', init, deadline);
 
       if (!response.ok) {
         throw new Error(`HTTP error ${response.status}`);
       }
 
-      const data = await response.json();
       if (data.error) {
         throw new Error(data.error.message || JSON.stringify(data.error));
       }
 
       return data.result;
-    } catch {
+    } catch (error) {
+      if (error instanceof WalletPreparationInterrupted) throw error;
       return null;
     }
   }
@@ -6629,7 +6650,7 @@ export class WalletService {
     });
 
     try {
-      const response = await fetch('/api/wallet/get_output_distribution', {
+      const { response, data: resultData } = await readWalletPreparationJson('/api/wallet/get_output_distribution', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -6654,7 +6675,6 @@ export class WalletService {
         return;
       }
 
-      const resultData = await response.json();
       if (!resultData.distributions?.length) {
         reportAssetDiagnostic('asset.send_output_distribution_failed', {
           tokenShape,
@@ -6669,7 +6689,7 @@ export class WalletService {
 
       this.cacheOutputDistributionCount(
         distributionAssetType,
-        this.readOutputDistributionCount(resultData)
+        this.readOutputDistributionCount(resultData, true)
       );
       const dist = resultData.distributions[0];
       const distLen = dist.distribution?.length || 0;
@@ -6885,11 +6905,12 @@ export class WalletService {
 
   private async injectJsonRpcResponses(
     assetType: string = 'SAL1',
-    options: { compactOutputCount?: number | null } = {}
+    options: { compactOutputCount?: number | null; deadline?: number } = {}
   ): Promise<void> {
     const distributionAssetType = this.toDaemonAssetType(assetType || 'SAL1');
 
-    const infoData = await this.fetchRpcWithRetry('get_info');
+    const deadline = options.deadline ?? Date.now() + WALLET_PREPARATION_TIMEOUT_MS;
+    const infoData = await this.fetchRpcWithRetry('get_info', {}, deadline);
     if (infoData) {
       const height = infoData.height || 0;
       const targetHeight = infoData.target_height || height;
@@ -6903,13 +6924,13 @@ export class WalletService {
       }
     }
 
-    const versionData = await this.fetchRpc('get_version');
+    const versionData = await this.fetchRpc('get_version', {}, deadline);
     if (versionData) {
       const version = versionData.version || 196610;
       await this.engineCallOptional('inject_rpc_version', [version]);
     }
 
-    const feeData = await this.fetchRpcWithRetry('get_fee_estimate');
+    const feeData = await this.fetchRpcWithRetry('get_fee_estimate', {}, deadline);
     if (feeData) {
       const baseFee = feeData.fee || 360;
       const fees = feeData.fees || [baseFee];
@@ -6918,7 +6939,7 @@ export class WalletService {
       await this.engineCallOptional('inject_fee_estimate', [baseFee, JSON.stringify(fees), quantizationMask]);
     }
 
-    const forkData = await this.fetchRpcWithRetry('hard_fork_info', { version: 0 });
+    const forkData = await this.fetchRpcWithRetry('hard_fork_info', { version: 0 }, deadline);
     if (forkData) {
       const version = forkData.version || 10;
       const earliestHeight = forkData.earliest_height || 0;
@@ -6947,7 +6968,7 @@ export class WalletService {
       max_count: 0,
       unlocked: true,
       recent_cutoff: Math.floor(Date.now() / 1000) - 3600
-    });
+    }, deadline);
     if (histogramData) {
       await this.engineCallOptional('inject_json_rpc_response', ['get_output_histogram', JSON.stringify({
         jsonrpc: '2.0', id: '0', result: histogramData
@@ -6960,7 +6981,7 @@ export class WalletService {
       const headersData = await this.fetchRpc('getblockheadersrange', {
         start_height: startH,
         end_height: endH
-      });
+      }, deadline);
       if (headersData) {
         await this.engineCallOptional('inject_json_rpc_response', ['getblockheadersrange', JSON.stringify({
           jsonrpc: '2.0', id: '0', result: headersData
@@ -6985,7 +7006,7 @@ export class WalletService {
       let resultData: any = null;
       for (let attempt = 1; attempt <= DISTRIBUTION_FETCH_ATTEMPTS; attempt++) {
         try {
-          response = await fetch('/api/wallet/get_output_distribution', {
+          ({ response, data: resultData } = await readWalletPreparationJson('/api/wallet/get_output_distribution', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -6995,13 +7016,12 @@ export class WalletService {
               to_height: 0,
               asset_type: distributionAssetType
             })
-          });
+          }, deadline));
           if (response.ok) {
-            resultData = await response.json();
             if (resultData?.distributions?.length > 0) break;
           }
         } catch (distFetchError) {
-          if (attempt >= DISTRIBUTION_FETCH_ATTEMPTS) throw distFetchError;
+          if (distFetchError instanceof WalletPreparationInterrupted || attempt >= DISTRIBUTION_FETCH_ATTEMPTS) throw distFetchError;
         }
         if (attempt < DISTRIBUTION_FETCH_ATTEMPTS) {
           await new Promise(resolve => setTimeout(resolve, 600 * attempt));
@@ -7013,7 +7033,7 @@ export class WalletService {
         if (resultData.distributions?.length > 0) {
           this.cacheOutputDistributionCount(
             distributionAssetType,
-            this.readOutputDistributionCount(resultData)
+            this.readOutputDistributionCount(resultData, true)
           );
           const dist = resultData.distributions[0];
           const distLen = dist.distribution?.length || 0;
@@ -7154,6 +7174,7 @@ export class WalletService {
         }, 'warn');
       }
     } catch (error: any) {
+      if (error instanceof WalletPreparationInterrupted) throw error;
       reportAssetDiagnostic('asset.send_output_distribution_failed', {
         tokenShape: getTokenShape(distributionAssetType),
         result: 'failed',

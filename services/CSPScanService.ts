@@ -80,7 +80,7 @@ export const SUBADDRESS_OWNERSHIP_CACHE_VERSION = '8.2.22-v113c-dual-wasm-202607
 // CSPScanner.js changes independently of the WASM asset. Pin the script URL to
 // its exact bytes so a long-lived wallet cannot reuse an immutable pre-hardening
 // scanner from a prior deploy and silently fall back to blob workers.
-export const CSP_SCANNER_SCRIPT_SHA256 = '8a3c7c4f1a6f1871eb68e9119a96c82be445d790153e3f79b9c7c5d08e331e05';
+export const CSP_SCANNER_SCRIPT_SHA256 = '6c9877a8929e6bbb6b67c37963eea013eaade8f9a05500953988f7074eabbca9';
 
 interface CachedSubaddressOwnership {
   walletKey: string;
@@ -1387,27 +1387,34 @@ class CSPScanService {
       return Number.isFinite(value) && value > 0 ? value : 0;
     };
 
-    const registrationResponse = await fetchWithTimeout('/api/wallet/stake-cache/registration?v=5.1.6', {}, 30000);
-    if (registrationResponse.ok) {
-      const csv = await registrationResponse.text();
-      if (csv.length === 0) {
-        return null;
+    // Keep the read deadline through the body. The same registration set is
+    // available as compact JSON if the text request breaks in transit.
+    const readRegistration = async (legacy: boolean) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 30000);
+      try {
+        const path = legacy ? '/api/wallet/stake-cache' : '/api/wallet/stake-cache/registration';
+        const response = await fetch(path + '?v=5.1.6', { signal: controller.signal });
+        if (!response.ok) throw new Error(`Stake registration HTTP ${response.status}`);
+        return { response, data: legacy ? await response.json() : await response.text() };
+      } finally {
+        clearTimeout(timer);
       }
+    };
+    try {
+      const { response, data: csv } = await readRegistration(false);
+      if (!csv.length) return null;
       return {
-        csv,
-        height: readHeaderNumber(registrationResponse, 'X-Stake-Cache-Height'),
-        count: readHeaderNumber(registrationResponse, 'X-Stake-Registration-Count')
+        csv, height: readHeaderNumber(response, 'X-Stake-Cache-Height'),
+        count: readHeaderNumber(response, 'X-Stake-Registration-Count'),
       };
+    } catch (error) {
+      reportClientEvent('scan.stake_registration_fallback', { level: 'warn', message: String(error) });
     }
 
-    const legacyResponse = await fetchWithTimeout('/api/wallet/stake-cache?v=5.1.6', {}, 30000);
-    if (!legacyResponse.ok) {
-      return null;
-    }
-
-    const stakeData = await legacyResponse.json();
-    if (!stakeData.success || !Array.isArray(stakeData.stakes)) {
-      return null;
+    const { data: stakeData } = await readRegistration(true);
+    if (!stakeData?.success || !Array.isArray(stakeData.stakes)) {
+      throw new Error('Incomplete stake registration response');
     }
 
     const postCarrotStakes = stakeData.stakes.filter((s: any) =>
@@ -2140,6 +2147,9 @@ class CSPScanService {
     const useBundle = shouldUseBundle(isAndroid);
     const maxWorkerCount = isIncremental ? Math.max(1, Math.floor(getOptimalWorkerCount() / 2)) : getOptimalWorkerCount();
     const deviceMemory = Number((navigator as any).deviceMemory);
+    // A dense six-chunk batch took longer than the watchdog on low-memory WebViews.
+    // Commit each verified chunk there so an interruption cannot discard the whole batch.
+    const batchSize = isAndroid ? (deviceMemory > 0 && deviceMemory <= 2 ? 1 : 6) : 20;
     const workerPolicy = resolveScanWorkerPolicy({
       userAgent: ua,
       hardwareConcurrency: navigator.hardwareConcurrency,
@@ -2264,14 +2274,12 @@ class CSPScanService {
     let forceSingleChunkScan = false;
     let cspCacheEpoch = '';
     try {
-      const networkResp = await fetchWithTimeout('/api/network', {}, 5000);
-      if (networkResp.ok) {
-        const cfg = await networkResp.json();
-        disableStakeFilter = cfg?.disableStakeFilter === true;
-        forceSingleChunkScan = cfg?.forceSingleChunkScan === true;
-        cspCacheEpoch = typeof cfg?.cspCacheEpoch === 'string' ? cfg.cspCacheEpoch : '';
-      }
-    } catch {
+      const cfg = await walletService.getScanNetworkConfig();
+      disableStakeFilter = cfg.disableStakeFilter === true;
+      forceSingleChunkScan = cfg.forceSingleChunkScan === true;
+      cspCacheEpoch = typeof cfg.cspCacheEpoch === 'string' ? cfg.cspCacheEpoch : '';
+    } catch (error) {
+      reportClientEvent('scan.network_config_unavailable', { level: 'error', message: String(error) });
     }
     let stakeReturnHeights: number[] = [];
     if (!disableStakeFilter) {
@@ -2352,7 +2360,7 @@ class CSPScanService {
       androidParallelStartup,
       hardwareConcurrency,
       deviceMemory: workerPolicy.deviceMemory || 0,
-      batchSize: isAndroid ? 6 : 20,
+      batchSize,
       chunkSize: 1000,
       useBundleMode: useBundle,
       useBatchMode: !forceSingleChunkOnTest,
@@ -2380,7 +2388,7 @@ class CSPScanService {
       workerCount: maxWorkerCount,
       useBundleMode: useBundle,
       useBatchMode: !forceSingleChunkOnTest,
-      batchSize: isAndroid ? 6 : 20,
+      batchSize,
       chunkSize: 1000,
       scanTargetHeight: endHeight,
       ...overrides,
@@ -2408,7 +2416,10 @@ class CSPScanService {
         let phaseLabel = '1';
         let statusMsg = 'Scanning blockchain...';
 
-        const rawProgress = Math.min(1, Math.max(0, Number(data.progress) || 0));
+        const seededChunks = journalSeededCoverageBlocks / 1000;
+        const completedChunks = (Number(data.completedChunks) || 0) + seededChunks;
+        const totalChunks = (Number(data.totalChunks) || 0) + seededChunks;
+        const rawProgress = Math.min(1, Math.max(0, totalChunks > 0 ? completedChunks / totalChunks : Number(data.progress) || 0));
 
         // Monotonic progress map (internal 0-1 fraction of the main scan; *0.85 when phase-2b
         // will run). Pass-1 view-tag scan = first 40% of the main scan (→ 0-34% of the bar).
@@ -2419,8 +2430,8 @@ class CSPScanService {
           progress: rawProgress,
           scannedBlocks: data.scannedBlocks || 0,
           totalBlocks: data.totalBlocks || 0,
-          completedChunks: data.completedChunks || 0,
-          totalChunks: data.totalChunks || 0,
+          completedChunks,
+          totalChunks,
           viewTagMatches: data.viewTagMatches || 0,
           bytesReceived: data.bytesReceived || 0,
           blocksPerSecond: data.scannedBlocks / elapsed,
@@ -2435,7 +2446,6 @@ class CSPScanService {
         reportProgress(progress);
         const now = performance.now();
         const progressBucket = Math.floor((overallProgress || 0) * 20) * 5;
-        const completedChunks = Number(data.completedChunks || 0);
         const shouldEmitProgress =
           progressBucket !== lastProgressBucket ||
           completedChunks !== lastProgressChunkCount ||
@@ -2449,7 +2459,7 @@ class CSPScanService {
             percentage: Math.min(99, Math.round(overallProgress * 100)),
             blocksScanned: data.scannedBlocks || 0,
             completedChunks,
-            totalChunks: data.totalChunks || 0,
+            totalChunks,
             viewTagMatches: data.viewTagMatches || 0,
             bytesReceived: data.bytesReceived || 0,
             blocksPerSecond: Number.isFinite(progress.blocksPerSecond) ? progress.blocksPerSecond : 0,
@@ -2524,7 +2534,7 @@ class CSPScanService {
       isAndroid,
       useBundleMode: useBundle,
       useBatchMode: !forceSingleChunkOnTest,
-      batchSize: isAndroid ? 6 : 20,
+      batchSize,
       chunkSize: 1000,
     });
     let result = usePreciseRuns

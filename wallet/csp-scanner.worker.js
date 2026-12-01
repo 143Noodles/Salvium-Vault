@@ -289,7 +289,7 @@ async function handleLoadWasm(msg) {
         stopNeedWasmTimer();
 
         const wasmBinary = msg.wasmBinary;
-        if (!wasmBinary || wasmBinary.byteLength === 0) {
+        if (!msg.wasmModule && (!wasmBinary || wasmBinary.byteLength === 0)) {
             throw new Error('No WASM binary provided');
         }
         const glueUrl = String(msg.glueUrl || '');
@@ -299,11 +299,11 @@ async function handleLoadWasm(msg) {
 
         self.postMessage({
             type: 'WASM_LOAD_STARTED',
-            wasmBytes: wasmBinary.byteLength || 0,
+            wasmBytes: msg.wasmBytes || wasmBinary?.byteLength || 0,
             wasmVariant
         });
 
-        const wasmModule = await WebAssembly.compile(wasmBinary);
+        const wasmModule = msg.wasmModule || await WebAssembly.compile(wasmBinary);
 
         importScripts(glueUrl);
         const factory = typeof SalviumWallet !== 'undefined' ? SalviumWallet : self.SalviumWallet;
@@ -320,7 +320,7 @@ async function handleLoadWasm(msg) {
             instantiateWasm: (imports, successCallback) => {
                 WebAssembly.instantiate(wasmModule, imports).then(instance => {
                     successCallback(instance, wasmModule);
-                }, rejectInstantiate);
+                }).catch(rejectInstantiate);
                 return {};
             },
             locateFile: (path) => path,

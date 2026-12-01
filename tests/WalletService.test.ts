@@ -1212,8 +1212,8 @@ describe('WalletService', () => {
       const createTx = (service as unknown as { walletInstance: { create_transaction_with_asset_json: ReturnType<typeof vi.fn> } }).walletInstance.create_transaction_with_asset_json;
       expect(createTx).toHaveBeenCalledWith('SalvRecipientAddress', '3', 'salCULT', 15, 1, '');
       const injectRpc = (service as unknown as { injectJsonRpcResponses: ReturnType<typeof vi.fn> }).injectJsonRpcResponses;
-      expect(injectRpc).toHaveBeenCalledWith('salCULT');
-      expect(injectRpc).toHaveBeenCalledWith('SAL1');
+      expect(injectRpc).toHaveBeenCalledWith('salCULT', { deadline: expect.any(Number) });
+      expect(injectRpc).toHaveBeenCalledWith('SAL1', { deadline: expect.any(Number) });
     });
 
     it('falls back to unmixable token sends when random outputs are unavailable for new assets', async () => {

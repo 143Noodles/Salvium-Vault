@@ -482,7 +482,7 @@ class CSPScanner {
     }
 
     static WASM_VERSION = '8.2.38-v113c';
-    static WORKER_VERSION = '35975aaa7cb4551663a9670f7f5ca5e094ecfc1919e2843126c4e9c367477a70';
+    static WORKER_VERSION = '623102f8175815484f08cb9df06ae06dcf7f7ea3777be022cd9f55d57b7f8687';
 
     // fetch() with a hard timeout so a stuck/half-open connection can't hang init/scan forever.
     static async fetchWithTimeout(url, options = {}, timeoutMs = 60000) {
@@ -562,6 +562,21 @@ class CSPScanner {
 
 
     static wasmAssetVersionPromise = null;
+    static compiledWasm = null;
+
+    // Reuse compiled code across scanner workers and scan attempts in this document.
+    // Each worker still instantiates a separate module with its own native wallet memory.
+    static compileScannerWasm(glueUrl, bytes) {
+        if (!CSPScanner.compiledWasm || CSPScanner.compiledWasm.url !== glueUrl) {
+            const entry = { url: glueUrl, module: WebAssembly.compile(bytes) };
+            CSPScanner.compiledWasm = entry;
+            entry.module.catch(() => {
+                if (CSPScanner.compiledWasm === entry) CSPScanner.compiledWasm = null;
+            });
+        }
+        return CSPScanner.compiledWasm.module;
+    }
+
 
     // Direct-origin failover for bulk scan data: Cloudflare (which proxies
     // vault.salvium.tools) can 403 a client mid-restore (WAF/anti-bot scoring); the
@@ -636,11 +651,16 @@ class CSPScanner {
             CSPScanner.bulkWasmUrl('SalviumWallet.js', this.wasmVariant)
         ]);
         this.wasmGlueUrl = glueUrl;
-        const response = await CSPScanner.fetchWithTimeout(wasmUrl, {}, 90000);
-        if (!response.ok) {
-            throw new Error(`Failed to fetch WASM: ${response.status}`);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 90000);
+        try {
+            const response = await fetch(wasmUrl, { signal: controller.signal });
+            if (!response.ok) throw new Error(`Failed to fetch WASM: ${response.status}`);
+            this.wasmBinary = await response.arrayBuffer();
+            this.wasmModulePromise = CSPScanner.compileScannerWasm(glueUrl, this.wasmBinary).catch(() => null);
+        } finally {
+            clearTimeout(timer);
         }
-        this.wasmBinary = await response.arrayBuffer();
         return this.wasmBinary;
     }
 
@@ -1182,10 +1202,6 @@ class CSPScanner {
             return;
         }
 
-        if (this.workers.length > 0 && this.workers.every(w => w.ready)) {
-            return;
-        }
-
         const wasmBinary = await this.fetchWasmBinary();
 
         const initPromises = [];
@@ -1270,7 +1286,7 @@ class CSPScanner {
 
             let wasmPayloadSent = false;
             let proactiveLoadTimer = null;
-            const sendWasmPayload = (trigger) => {
+            const sendWasmPayload = async (trigger) => {
                 if (settled || wasmPayloadSent) return;
                 wasmPayloadSent = true;
                 this.emitTelemetry('scan.worker_wasm_payload_sent', {
@@ -1282,6 +1298,21 @@ class CSPScanner {
                     wasmVariant: this.wasmVariant
                 });
                 try {
+                    // Some WebViews cannot clone a WebAssembly.Module. They keep the
+                    // byte-transfer path and compile in the worker under its policy.
+                    const wasmModule = this.wasmModulePromise ? await this.wasmModulePromise : null;
+                    if (settled) return;
+                    if (wasmModule) {
+                        try {
+                            worker.postMessage({
+                                type: 'LOAD_WASM', wasmModule, wasmBytes: wasmBinary.byteLength,
+                                glueUrl: this.wasmGlueUrl, wasmVariant: this.wasmVariant
+                            });
+                            return;
+                        } catch (error) {
+                            if (error?.name !== 'DataCloneError') throw error;
+                        }
+                    }
                     const payloadWasmBinary = wasmBinary && typeof wasmBinary.slice === 'function'
                         ? wasmBinary.slice(0)
                         : wasmBinary;
@@ -2465,11 +2496,15 @@ class CSPScanner {
             this.watchdogRequeueCount[wdKey] = wdCount;
             const WATCHDOG_MAX_REQUEUE = 3;
 
-            if (wdCount <= WATCHDOG_MAX_REQUEUE) {
-                this.taskQueue.unshift({
-                    ...stuckTask,
-                    isRetry: true
-                });
+            if (stuckTask.isBatch && stuckTask.chunkCount > 1) {
+                // Reissue the complete range in single chunks so a dense batch cannot
+                // repeatedly lose completed native work to the same watchdog.
+                const chunks = Array.from({ length: stuckTask.chunkCount }, (_, index) => ({
+                    ...stuckTask, startHeight: requestHeight + index * this.chunkSize, chunkCount: 1, isRetry: true
+                }));
+                this.taskQueue.unshift(...chunks);
+            } else if (wdCount <= WATCHDOG_MAX_REQUEUE) {
+                this.taskQueue.unshift({ ...stuckTask, isRetry: true });
             } else {
                 this.failedBatches = this.failedBatches || [];
                 this.failedBatches.push({
@@ -2989,6 +3024,11 @@ class CSPScanner {
             responseItems: this.taskQueue.length,
             totalChunks,
             runCount: normalizedRuns.length,
+        });
+
+        this.onProgress({
+            progress: 0, scannedBlocks: 0, totalBlocks, completedChunks: 0, totalChunks,
+            viewTagMatches: 0, bytesReceived: 0,
         });
 
         if (this.taskQueue.length === 0) {

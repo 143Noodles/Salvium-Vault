@@ -61,12 +61,7 @@ try {
   assert.match(bridgeWorker.headers()['content-security-policy'] || '', /'unsafe-eval'/);
   assert.match(bridgeWorker.headers()['cache-control'] || '', /no-store/);
 
-  const strictNavigation = page.waitForResponse(
-    (response) => response.request().resourceType() === 'document' &&
-      response.url().startsWith(base) &&
-      response.headers()['x-salvium-csp-mode'] === 'strict',
-    { timeout: 45_000 },
-  );
+  const navigationCount = documentModes.length;
   await blocker.close();
   await page.bringToFront();
   await page.waitForFunction(async () => {
@@ -78,10 +73,14 @@ try {
       return false;
     }
   }, undefined, { timeout: 45_000, polling: 500 });
-  await strictNavigation;
-  await sleep(2_000);
+  await page.waitForFunction(() => {
+    const policy = document.getElementById('vault-strict-executable-policy')?.content || '';
+    return policy.includes("'wasm-unsafe-eval'") && !policy.includes("'unsafe-eval'");
+  });
+  assert.equal(documentModes.length, navigationCount, 'enabling strict CSP interrupted the running document');
+  await page.reload({ waitUntil: 'domcontentloaded' });
 
-  assert.ok(documentModes.some(({ mode }) => mode === 'strict'), 'app did not reload under strict CSP');
+  assert.ok(documentModes.some(({ mode }) => mode === 'strict'), 'next navigation did not receive strict CSP');
   const strictDocument = [...documentModes].reverse().find(({ mode }) => mode === 'strict');
   assert.ok(strictDocument?.csp.includes("'wasm-unsafe-eval'"), 'strict document does not permit WASM compilation');
   assert.ok(!strictDocument?.csp.includes("'unsafe-eval'"), 'strict document still permits JavaScript string execution');

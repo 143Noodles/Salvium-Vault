@@ -3,7 +3,6 @@ import { isBundledNativeRuntime } from './utils/bundledRuntime';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
-import { walletService } from './services/WalletService';
 import { buildStrictExecutablePolicy } from './utils/cspPolicy.cjs';
 import '@fontsource/inter/300.css';
 import '@fontsource/inter/400.css';
@@ -18,7 +17,6 @@ import './index.css';
 import {
   buildVaultModeCookie,
   getDefaultVaultModeForHostname,
-  getOnboardingModeFromUrl,
   getVaultModeFromCookie,
   isTestVaultHostname,
 } from './utils/vaultNetwork';
@@ -353,6 +351,15 @@ type CspReadinessResponse = {
 };
 
 let cspReadinessCheckInFlight = false;
+function applyStrictDocumentPolicy(): void {
+  if (document.getElementById('vault-strict-executable-policy')) return;
+  const policy = document.createElement('meta');
+  policy.id = 'vault-strict-executable-policy';
+  policy.httpEquiv = 'Content-Security-Policy';
+  policy.content = buildStrictExecutablePolicy(document.querySelector<HTMLScriptElement>('script[nonce]')?.nonce);
+  document.head.appendChild(policy);
+}
+
 let cspReadinessSettled = false;
 
 const askServiceWorkerForCspReadiness = async (
@@ -430,6 +437,7 @@ const attemptStrictCspReadiness = async (source: string): Promise<void> => {
       return;
     }
     if (policyAlreadySettled) {
+      if (status.mode === 'strict') applyStrictDocumentPolicy();
       cspReadinessSettled = true;
       return;
     }
@@ -441,13 +449,6 @@ const attemptStrictCspReadiness = async (source: string): Promise<void> => {
       return;
     }
 
-    const marker = `strict:${runtime.generation}`;
-    try {
-      if (window.sessionStorage.getItem('salvium_csp_readiness_reload') === marker) {
-        cspReadinessSettled = true;
-        return;
-      }
-    } catch {}
     const acknowledgement = await fetch('/api/csp-readiness/ack', {
       method: 'POST',
       cache: 'no-store',
@@ -462,23 +463,14 @@ const attemptStrictCspReadiness = async (source: string): Promise<void> => {
     if (!result?.ok || result.generation !== runtime.generation) {
       throw new Error('readiness acknowledgement mismatch');
     }
-    // A policy-only upgrade can arrive while a user is entering a seed or running a restore.
-    // Tighten this document immediately and keep the wallet alive. The HttpOnly readiness
-    // cookie applies the same strict policy to subsequent worker and document responses.
-    const preserveWallet = getOnboardingModeFromUrl(window.location.href) !== 'initial' || walletService.hasWallet();
-    if (preserveWallet) {
-      const policy = document.createElement('meta');
-      policy.httpEquiv = 'Content-Security-Policy';
-      policy.content = buildStrictExecutablePolicy(document.querySelector<HTMLScriptElement>('script[nonce]')?.nonce);
-      document.head.appendChild(policy);
-    }
+    // The readiness cookie also tightens future document and worker responses.
+    // A policy-only transition must keep the current wallet engine and forms alive.
+    applyStrictDocumentPolicy();
     cspReadinessSettled = true;
-    try { window.sessionStorage.setItem('salvium_csp_readiness_reload', marker); } catch {}
     reportClientEvent('frontend.csp_strict_enabled', {
       level: 'info',
-      context: { source, reason: preserveWallet ? 'active_document_hardened' : 'all_scope_clients_eval_free' },
+      context: { source, reason: 'active_document_hardened' },
     });
-    if (!preserveWallet) window.location.reload();
   } catch (error) {
     reportClientEvent('frontend.csp_readiness_deferred', {
       level: 'warn',

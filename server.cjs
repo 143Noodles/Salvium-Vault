@@ -12354,8 +12354,9 @@ function normalizeOutputDistributionRequestBody(body = {}) {
     };
 }
 
-function getOutputDistributionCacheKey(normalizedBody) {
+function getOutputDistributionCacheKey(nodeUrl, normalizedBody) {
     return JSON.stringify({
+        nodeUrl,
         amounts: normalizedBody.amounts,
         cumulative: normalizedBody.cumulative,
         from_height: normalizedBody.from_height,
@@ -12364,12 +12365,11 @@ function getOutputDistributionCacheKey(normalizedBody) {
     });
 }
 
-async function fetchOutputDistributionResult(body, operationName = 'get_output_distribution') {
-    const normalized = normalizeOutputDistributionRequestBody(body);
-    const cacheKey = getOutputDistributionCacheKey(normalized);
+async function fetchNodeOutputDistribution(nodeUrl, normalized, timeout) {
+    const cacheKey = getOutputDistributionCacheKey(nodeUrl, normalized);
     const cached = outputDistributionCache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < OUTPUT_DISTRIBUTION_CACHE_TTL_MS) {
-        return { result: cached.result, nodeUrl: cached.nodeUrl, cached: true };
+        return { result: cached.result, cached: true };
     }
 
     const rpcRequest = {
@@ -12387,22 +12387,12 @@ async function fetchOutputDistributionResult(body, operationName = 'get_output_d
         }
     };
 
-    const { response, nodeUrl } = await tryRpcNodes(async (nodeUrl) => {
-        const targetUrl = nodeUrl.replace(/\/$/, '') + '/json_rpc';
-        const resp = await axiosInstance({
-            method: 'POST',
-            url: targetUrl,
-            data: rpcRequest,
-            timeout: 120000
-        });
-
-        if (resp.data.error) {
-            throw new Error(resp.data.error.message || 'RPC error');
-        }
-        return resp;
-    }, operationName);
-
+    const response = await axiosInstance.post(nodeUrl.replace(/\/$/, '') + '/json_rpc', rpcRequest, { timeout });
+    if (response.data.error) throw new Error(response.data.error.message || 'RPC error');
     const result = response.data.result || response.data;
+    if (!Array.isArray(result?.distributions) || !result.distributions.length) {
+        throw new Error('Daemon returned an incomplete output distribution');
+    }
     outputDistributionCache.set(cacheKey, {
         result,
         nodeUrl,
@@ -12413,7 +12403,18 @@ async function fetchOutputDistributionResult(body, operationName = 'get_output_d
             .sort((a, b) => a[1].timestamp - b[1].timestamp)[0]?.[0];
         if (oldestKey) outputDistributionCache.delete(oldestKey);
     }
-    return { result, nodeUrl, cached: false };
+    return { result, cached: false };
+}
+
+async function fetchOutputDistributionResult(body, operationName = 'get_output_distribution') {
+    const normalized = normalizeOutputDistributionRequestBody(body);
+    const deadline = Date.now() + RANDOM_OUTS_ROUTE_TIMEOUT_MS;
+    const { response, nodeUrl } = await tryRpcNodes(nodeUrl => {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error('Output distribution lookup timed out');
+        return fetchNodeOutputDistribution(nodeUrl, normalized, Math.min(remaining, RANDOM_OUTS_DISTRIBUTION_TIMEOUT_MS));
+    }, operationName);
+    return { ...response, nodeUrl };
 }
 
 function readOutputDistributionCount(resultData) {
@@ -12473,25 +12474,20 @@ app.post(['/api/wallet/get_random_outs', '/vault/api/wallet/get_random_outs'], e
                 break;
             }
             emitRandomOutsLog('node_started', { remainingMs: remainingBeforeNode });
-            // Must pass rct_asset_type: ring validation uses asset_type_output_index, not global_output_index.
-            let distResponse;
+            // Use the same full, cumulative distribution as transaction preparation.
+            // The last entry is the asset-specific output count. Reuse only this node's response.
+            let totalOutputs;
             try {
                 const distStartedAt = Date.now();
                 const distTimeoutMs = Math.max(1000, Math.min(RANDOM_OUTS_DISTRIBUTION_TIMEOUT_MS, deadlineAt - Date.now() - 5000));
                 emitRandomOutsLog('distribution_started', { timeoutMs: distTimeoutMs });
-                distResponse = await axiosInstance.post(DAEMON_URL.replace(/\/$/, '') + '/json_rpc', {
-                    jsonrpc: '2.0',
-                    id: '0',
-                    method: 'get_output_distribution',
-                    params: {
-                        amounts: [amount],
-                        cumulative: false, binary: false,
-                        from_height: 0,
-                        to_height: 0,
-                        rct_asset_type: effectiveAssetType
-                    }
-                }, { timeout: distTimeoutMs });
-                emitRandomOutsLog('distribution_completed', { durationMs: Date.now() - distStartedAt });
+                const query = normalizeOutputDistributionRequestBody({ amounts: [amount], asset_type: effectiveAssetType });
+                const { result, cached } = await fetchNodeOutputDistribution(DAEMON_URL, query, distTimeoutMs);
+                const values = result.distributions[0]?.distribution;
+                if (!Array.isArray(values)) throw new Error('Daemon returned no asset output distribution');
+                totalOutputs = values.length ? Number(values[values.length - 1]) : 0;
+                if (!Number.isSafeInteger(totalOutputs) || totalOutputs < 0) throw new Error('Invalid daemon output count');
+                emitRandomOutsLog('distribution_completed', { durationMs: Date.now() - distStartedAt, cached });
             } catch (distError) {
                 timedOut = timedOut || distError.code === 'ECONNABORTED' || /timeout/i.test(distError.message || '');
                 emitRandomOutsLog('distribution_failed', {
@@ -12502,13 +12498,6 @@ app.post(['/api/wallet/get_random_outs', '/vault/api/wallet/get_random_outs'], e
                 continue;
             }
 
-            let totalOutputs = 2000000;
-            if (distResponse.data?.result?.distributions?.[0]) {
-                const dist = distResponse.data.result.distributions[0];
-                if (dist.distribution && dist.distribution.length > 0) {
-                    totalOutputs = dist.distribution.reduce((a, b) => a + b, 0);
-                }
-            }
             emitRandomOutsLog('distribution_ready', { outputCount: totalOutputs });
             if (!Number.isFinite(totalOutputs) || totalOutputs <= 0) {
                 insufficientOutputs = true;

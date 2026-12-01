@@ -3839,7 +3839,7 @@ const getDeviceMemoryBucket = (): string => {
                     const { getIncompleteJournal, getFullRestoreJournalPlan } = await import('./ScanJournal');
                     const incompleteJournal = await getIncompleteJournal(wallet.address);
                     const plan = getFullRestoreJournalPlan(incompleteJournal);
-                    if (incompleteJournal && plan && plan.scannedChunks.length >= 20) {
+                    if (incompleteJournal && plan && plan.scannedChunks.length > 0) {
                         cspScanService.setJournalResumePlan(plan);
                         reportClientEvent('scan.journal_resume_planned', {
                             level: 'info',
@@ -4252,7 +4252,8 @@ const getDeviceMemoryBucket = (): string => {
         let restoreSuccess = false;
         try {
             const result = await walletService.restoreFromMnemonic(mnemonic, '', finalRestoreHeight, {
-                deferSubaddressExpand: willImportCache,
+                // The required clean rescan immediately creates a new native wallet and expands it.
+                deferSubaddressExpand: willImportCache || (cacheMissingRequiresFullScan && !forceCleanRestoreScan && !hadData),
             });
             restoreSuccess = !!result;
         } catch (e) {
