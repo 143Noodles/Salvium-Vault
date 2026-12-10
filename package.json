@@ -80,5 +80,10 @@
   "allowScripts": {
     "esbuild@0.28.1": true,
     "sharp@0.34.5": true
+  },
+  "overrides": {
+    "@capacitor/cli": {
+      "tar": "^8.1.6"
+    }
   }
 }
