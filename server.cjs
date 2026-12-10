@@ -15,6 +15,7 @@ const {
 } = require('./utils/salpayRelay.cjs');
 const { buildContentSecurityPolicy, uaSupportsModernCsp } = require('./utils/cspPolicy.cjs');
 const { fetchCanonicalTransactionHashes } = require('./utils/canonicalTxMembership.cjs');
+const { readGetBlocksPage, mergeGetBlocksPages } = require('./utils/epeeBlocksMerge.cjs');
 const { registerMiningRoutes } = require('./services/minerManager.cjs');
 const { createMempoolPoller } = require('./mempool-poller.cjs');
 const { monitorEventLoopDelay } = require('perf_hooks');
@@ -1144,7 +1145,7 @@ const GLOBAL_DAEMON_URL = process.env.SALVIUM_RPC_URL || 'http://salvium:19081';
 const GLOBAL_DAEMON_BASE_URL = GLOBAL_DAEMON_URL.replace(/\/$/, '');
 const DEFAULT_WASM_BASENAME = 'SalviumWallet';
 const SALVIUM_WASM_RUNTIME_RELEASE = 'v1.1.3c';
-const SALVIUM_WASM_RUNTIME_BUILD = '5.54.18-hf14-v113c';
+const SALVIUM_WASM_RUNTIME_BUILD = '5.54.19-hf14-v113c';
 const SALVIUM_WASM_BASENAME = String(process.env.SALVIUM_WASM_BASENAME || inferWasmBasenameFromNetwork(SALVIUM_NETWORK))
     .replace(/\.(js|wasm)$/i, '')
     .replace(/\.worker$/i, '') || inferWasmBasenameFromNetwork(SALVIUM_NETWORK);
@@ -5338,7 +5339,46 @@ async function syncBlockCache() {
     }
 }
 
+// The daemon ends a getblocks.bin reply once it passes ~100 MiB, well before its 1000-block
+// count cap when blocks are large: 635000-635999 (156 MB) came back as 483 blocks and coverage
+// stalled at 635480. Page through the rest of the requested range and splice the replies, so
+// the chunk's .bin, CSP, TXI, spent index and stake cache all see every block.
+const GETBLOCKS_DAEMON_MAX_COUNT = 1000;
+const GETBLOCKS_MAX_PAGES = 8;
+
 async function fetchBlocksFromDaemon(startHeight, endHeight) {
+    const first = await fetchBlocksPageFromDaemon(startHeight);
+    let info;
+    try {
+        info = readGetBlocksPage(first);
+    } catch (_) {
+        return first;
+    }
+    const pages = [first];
+    let nextStart = startHeight + info.blockCount;
+    let lastCount = info.blockCount;
+    const chainCount = info.currentHeight || 0;
+    while (lastCount > 0 && lastCount < GETBLOCKS_DAEMON_MAX_COUNT &&
+           nextStart <= endHeight && nextStart < chainCount && pages.length < GETBLOCKS_MAX_PAGES) {
+        let page;
+        try {
+            page = await fetchBlocksPageFromDaemon(nextStart);
+            lastCount = readGetBlocksPage(page).blockCount;
+        } catch (err) {
+            console.warn(`[getblocks] Page at ${nextStart} failed; returning blocks ${startHeight}-${nextStart - 1}:`, err.message);
+            break;
+        }
+        if (lastCount === 0) break;
+        pages.push(page);
+        nextStart += lastCount;
+    }
+    if (pages.length === 1) return first;
+    const merged = mergeGetBlocksPages(pages, startHeight, endHeight);
+    console.log(`[getblocks] Spliced ${pages.length} size-capped replies: ${merged.blockCount} blocks from ${startHeight} (${merged.buffer.length} bytes)`);
+    return merged.buffer;
+}
+
+async function fetchBlocksPageFromDaemon(startHeight) {
     // Never ask the daemon for blocks at/past its tip: monerod-lineage daemons
     // score such bin requests as host failures and can auto-ban this server
     // (vault+vault-test were banned this way on 2026-07-03). lastKnownHeight is

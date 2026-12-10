@@ -39,6 +39,7 @@
           "utils/canonicalTxMembership.cjs",
           "utils/cspPolicy.cjs",
           "utils/salpayRelay.cjs",
+          "utils/epeeBlocksMerge.cjs",
           "mempool-poller.cjs",
           "utils/auditWireCacheMigration.cjs",
           "utils/auditPeriods.json",

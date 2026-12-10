@@ -285,7 +285,7 @@ int donna64_ge_scalarmult(unsigned char *r, const unsigned char *p,
 using namespace emscripten;
 
 static const char *WASM_VERSION =
-  "5.54.18-hf14-v113c";
+  "5.54.19-hf14-v113c";
 
 #define WASM_DEBUG_LOGGING 0
 #if WASM_DEBUG_LOGGING
@@ -324,7 +324,9 @@ static std::string tx_key_chain_to_hex(
 }
 
 uintptr_t allocate_binary_buffer(size_t size) {
-  if (size == 0 || size > 100 * 1024 * 1024) {
+  // 512 MiB: a 1000-block raw chunk of consolidation-heavy blocks reached 105 MB
+  // (635000-635999), and the old 100 MiB cap stalled server CSP coverage at 635480.
+  if (size == 0 || size > 512 * 1024 * 1024) {
     return 0;
   }
   try {

@@ -172,3 +172,12 @@ deployed files byte-for-byte. The JS glue did not change.
 - `INITIAL_MEMORY` is 64 MiB instead of 256 MiB (growth was already enabled). The wallet worker
   and each scan worker instantiate their own copy, and Android devices failed
   `WebAssembly.instantiate` with out-of-memory.
+
+## Larger raw block buffers, 5.54.19
+
+`allocate_binary_buffer` refused anything over 100 MiB. Blocks 635000-635999 total
+156 MB of raw epee (hundreds of ~330 KB blocks on 7-8 Dec 2026), so the server could not
+convert the chunk and CSP coverage stalled at 635480. The cap is now 512 MiB (heap max
+2 GiB); nothing else changed. The 5.54.18 sources first reproduced all four deployed files
+byte-for-byte; on real chunk 634000 the 5.54.19 CSP and TXI output is byte-identical to
+5.54.18. The JS glue files are unchanged.
