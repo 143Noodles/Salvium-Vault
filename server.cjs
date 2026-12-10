@@ -16,6 +16,7 @@ const {
 const { buildContentSecurityPolicy, uaSupportsModernCsp } = require('./utils/cspPolicy.cjs');
 const { fetchCanonicalTransactionHashes } = require('./utils/canonicalTxMembership.cjs');
 const { readGetBlocksPage, mergeGetBlocksPages } = require('./utils/epeeBlocksMerge.cjs');
+const { readCspRecordSpan, isCspChunkComplete } = require('./utils/cspChunkSpan.cjs');
 const { registerMiningRoutes } = require('./services/minerManager.cjs');
 const { createMempoolPoller } = require('./mempool-poller.cjs');
 const { monitorEventLoopDelay } = require('perf_hooks');
@@ -1021,6 +1022,17 @@ function getTailChunkStartForHeight(height) {
     return Math.floor(parsed / BLOCK_CHUNK_SIZE) * BLOCK_CHUNK_SIZE;
 }
 
+// Record span of a CSP chunk file, cached by mtime+size so periodic checks read each file once.
+const cspChunkSpanCache = new Map();
+async function getCspChunkSpan(filePath) {
+    const stat = await fs.stat(filePath);
+    const hit = cspChunkSpanCache.get(filePath);
+    if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.span;
+    const span = readCspRecordSpan(await fs.readFile(filePath));
+    cspChunkSpanCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, span });
+    return span;
+}
+
 async function getUsableCspBundleChunks({ includeData = false } = {}) {
     const chainHeight = await getCurrentChainHeightForCache();
     const stableTip = chainHeight > 0
@@ -1067,6 +1079,14 @@ async function getUsableCspBundleChunks({ includeData = false } = {}) {
             // A 12-byte non-genesis chunk is an empty placeholder; serving it would make clients treat unscanned ranges as scanned.
             if (parsed.start > 0 && txCount === 0 && stat.size <= 12) {
                 skippedInvalid++;
+                continue;
+            }
+            // A chunk whose records stop short (635000 ended at 635480 for two days) must not
+            // ship in the bundle: desktop and bundle restores treat bundled chunks as complete.
+            const span = await getCspChunkSpan(filePath);
+            if (!isCspChunkComplete(span, parsed.start, parsed.end)) {
+                skippedInvalid++;
+                console.warn(`[CSP Bundle] Skipping incomplete ${file}: records ${span.firstHeight}-${span.lastHeight}, exact=${span.exact}`);
                 continue;
             }
             candidates.push({
@@ -2973,7 +2993,9 @@ async function readChunkTxCount(filename, offset) {
     }
 }
 
-async function findIncompleteCspChunks(chainHeight) {
+// compareTxi=false on the desktop sidecar: its bundle-exploded chunks may lack or predate
+// their TXI, so only coverage records and the CSP records themselves are trusted there.
+async function findIncompleteCspChunks(chainHeight, { compareTxi = true } = {}) {
     const incomplete = [];
     const files = await fs.readdir(CSP_CACHE_DIR);
     for (const file of files) {
@@ -2986,6 +3008,17 @@ async function findIncompleteCspChunks(chainHeight) {
             incomplete.push({ start: parsed.start, end: chunkEnd, reason: `coverage ends at ${coveredEnd}` });
             continue;
         }
+        try {
+            const span = await getCspChunkSpan(path.join(CSP_CACHE_DIR, file));
+            if (!isCspChunkComplete(span, parsed.start, chunkEnd)) {
+                incomplete.push({ start: parsed.start, end: chunkEnd, reason: `records span ${span.firstHeight}-${span.lastHeight}` });
+                continue;
+            }
+        } catch (err) {
+            if (err.code !== 'ENOENT') throw err;
+            continue;
+        }
+        if (!compareTxi) continue;
         try {
             const cspTxs = await readChunkTxCount(path.join(CSP_CACHE_DIR, file), 8);
             const txiTxs = await readChunkTxCount(getTxiFilename(parsed.start, chunkEnd), 4);
@@ -3004,13 +3037,11 @@ const INCOMPLETE_CSP_HEAL_INTERVAL_MS = 60 * 60 * 1000;
 let lastIncompleteCspHealAt = Date.now();
 async function healIncompleteCspChunks() {
     if (!CSP_CACHE_ENABLED || incompleteCspHealRunning) return;
-    // Desktop sidecar chunks come from the bundle without TXI siblings; see checkAndFillMissingCspChunks.
-    if (process.env.SALVIUM_ALLOW_PRIVATE_NODES === '1') return;
     incompleteCspHealRunning = true;
     try {
         const chainHeight = await getCurrentChainHeightForCache();
         if (!(chainHeight > 0)) return;
-        const incomplete = await findIncompleteCspChunks(chainHeight);
+        const incomplete = await findIncompleteCspChunks(chainHeight, { compareTxi: !DESKTOP_SIDECAR });
         for (const chunk of incomplete) {
             console.warn(`[CSP-Heal] Regenerating incomplete chunk ${chunk.start}-${chunk.end}: ${chunk.reason}`);
             const ok = await updateLatestCspChunk(chunk.start, chunk.end);
@@ -7337,6 +7368,44 @@ app.get(['/api/debug/cache-health', '/vault/api/debug/cache-health'], noCacheHea
         res.json(snapshot);
     } catch (e) {
         res.status(500).json({ ready: false, error: e.message });
+    }
+});
+
+// Index freshness for monitoring and for clients deciding whether a repaired range is safe
+// to rescan. 503 when the watcher, spend or stake index lags the tip or a chunk below the tip
+// is incomplete (the 635000 stall went unnoticed for two days behind a healthy readyz).
+const INDEX_HEALTH_MAX_LAG_BLOCKS = Math.max(10, parseInt(process.env.SALVIUM_INDEX_HEALTH_MAX_LAG || '60', 10) || 60);
+app.get(['/api/index-health', '/vault/api/index-health'], noCacheHeaders, async (req, res) => {
+    try {
+        const tip = await getPrepareChainTip();
+        if (!(tip > 0)) {
+            res.status(503).json({ ok: false, chainTip: 0, problems: ['chain tip unknown'], incompleteChunks: [] });
+            return;
+        }
+        const incompleteChunks = CSP_CACHE_ENABLED
+            ? await findIncompleteCspChunks(tip, { compareTxi: !DESKTOP_SIDECAR })
+            : [];
+        const lag = {
+            watcher: realtimeWatcherStatus.enabled ? Math.max(0, tip - (realtimeWatcherStatus.lastHeight || 0)) : null,
+            spends: Math.max(0, tip - 1 - (keyImageCache.lastScannedHeight || 0)),
+            stakes: Math.max(0, tip - 1 - (stakeCache.lastScannedHeight || 0)),
+        };
+        const problems = [];
+        for (const chunk of incompleteChunks) problems.push(`chunk ${chunk.start}-${chunk.end} incomplete (${chunk.reason})`);
+        if (lag.watcher !== null && lag.watcher > INDEX_HEALTH_MAX_LAG_BLOCKS) problems.push(`block watcher ${lag.watcher} blocks behind`);
+        if (!DESKTOP_SIDECAR && lag.spends > INDEX_HEALTH_MAX_LAG_BLOCKS) problems.push(`spend index ${lag.spends} blocks behind`);
+        if (!DESKTOP_SIDECAR && lag.stakes > INDEX_HEALTH_MAX_LAG_BLOCKS) problems.push(`stake index ${lag.stakes} blocks behind`);
+        res.status(problems.length ? 503 : 200).json({
+            ok: problems.length === 0,
+            chainTip: tip,
+            lag,
+            tailRegenFailureStreak: realtimeWatcherStatus.tailRegenFailureStreak || 0,
+            lastRegenIncomplete: realtimeWatcherStatus.lastRegenIncomplete || null,
+            incompleteChunks,
+            problems,
+        });
+    } catch (err) {
+        res.status(503).json({ ok: false, problems: [`index health check failed: ${err.message}`], incompleteChunks: [] });
     }
 });
 

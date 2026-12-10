@@ -44,6 +44,7 @@ import { notifyIncomingTransactions } from '../utils/desktopNotify';
 import { isNativePlatform, isDesktopApp } from '../utils/runtime';
 import { getPackagedWalletAssetUrl } from '../utils/bundledRuntime';
 import { reportClientEvent, reportTaskEvent } from '../utils/clientTelemetry';
+import { markScanDataRepairApplied, resolvePendingScanDataRepair, type ScanDataRepair } from '../utils/scanDataRepairs';
 import { getSyncWatchdogDecision } from '../utils/syncWatchdog';
 import { getWalletRescanCacheKeys } from '../utils/walletRescan';
 import {
@@ -5431,9 +5432,26 @@ const getDeviceMemoryBucket = (): string => {
                 }
  } catch (e) { }
 
+            // A server range that was served incomplete and later repaired is rescanned through
+            // the same rollback as a reorg (see utils/scanDataRepairs).
+            let dataRepair: ScanDataRepair | null = null;
+            if (!reorgDetected && address && fromHeight === undefined) {
+                dataRepair = await resolvePendingScanDataRepair(address, walletHeight);
+                if (dataRepair) {
+                    reorgDetected = true;
+                    reorgHeight = dataRepair.fromHeight;
+                    reportClientEvent('scan.data_repair_rewind', {
+                        level: 'warn',
+                        message: `Rescanning repaired server range from ${dataRepair.fromHeight}`,
+                        context: { repairId: dataRepair.id, fromHeight: dataRepair.fromHeight, walletHeight, networkHeight },
+                    });
+                }
+            }
+
             if (reorgDetected && reorgHeight > 0) {
                 walletHeight = reorgHeight;
                 await walletService.setWalletHeight(reorgHeight);
+                if (dataRepair && address) markScanDataRepairApplied(address, dataRepair.id);
                 clearCompletedChunks();
                 if (address) {
                     await pruneCheckpointCoverageFromHeight(address, reorgHeight);

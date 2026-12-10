@@ -181,7 +181,7 @@ async function verifyDesktop() {
     }
     for (const relative of [
       'content-version.json', 'server.cjs', 'server-csp-worker.cjs', 'services/minerManager.cjs',
-      'utils/canonicalTxMembership.cjs', 'utils/cspPolicy.cjs', 'utils/salpayRelay.cjs', 'utils/epeeBlocksMerge.cjs',
+      'utils/canonicalTxMembership.cjs', 'utils/cspPolicy.cjs', 'utils/salpayRelay.cjs', 'utils/epeeBlocksMerge.cjs', 'utils/cspChunkSpan.cjs',
       'dist/index.html', 'wallet/SalviumWallet.js', 'wallet/SalviumWallet.wasm',
       'wallet/SalviumWalletBaseline.js', 'wallet/SalviumWalletBaseline.wasm',
       'wallet/wallet-host.worker.js', 'wallet/csp-scanner.worker.js', 'wallet/seed-validator.worker.js',
