@@ -17,6 +17,13 @@ const { buildContentSecurityPolicy, uaSupportsModernCsp } = require('./utils/csp
 const { fetchCanonicalTransactionHashes } = require('./utils/canonicalTxMembership.cjs');
 const { readGetBlocksPage, mergeGetBlocksPages } = require('./utils/epeeBlocksMerge.cjs');
 const { readCspRecordSpan, isCspChunkComplete } = require('./utils/cspChunkSpan.cjs');
+const {
+    SPENT_INDEX_BIN_RECORD_SIZE,
+    encodeSpentIndexRecord,
+    rebuildSpentIndexBinFrom,
+    appendSpentIndexBinInto,
+    replaceSpentIndexTail,
+} = require('./utils/spentIndexTail.cjs');
 const { registerMiningRoutes } = require('./services/minerManager.cjs');
 const { createMempoolPoller } = require('./mempool-poller.cjs');
 const { monitorEventLoopDelay } = require('perf_hooks');
@@ -1686,7 +1693,19 @@ function rollbackStakeCacheFromHeight(fromHeight) {
     return removed;
 }
 
+let stakeCacheUpdateInFlight = false;
+
 async function updateStakeCache() {
+    if (stakeCacheUpdateInFlight) return;
+    stakeCacheUpdateInFlight = true;
+    try {
+        return await updateStakeCacheInner();
+    } finally {
+        stakeCacheUpdateInFlight = false;
+    }
+}
+
+async function updateStakeCacheInner() {
     if (!wasmModuleReady || !wasmModule) {
         console.log('[Stake Cache] WASM not ready, skipping update');
         return;
@@ -1702,48 +1721,78 @@ async function updateStakeCache() {
         const chainTopHeight = getTopBlockHeightFromChainHeight(chainHeight);
         const tailRefresh = await refreshTailBlockCacheFromDaemon(chainHeight, 'stake-cache-scan');
         const rollbackFrom = getTailChunkStartForHeight(chainTopHeight);
+        const currentLastScanned = Number(stakeCache.lastScannedHeight || 0);
+        const chainShrank = chainTopHeight > 0 && currentLastScanned > chainTopHeight;
         const shouldRollbackTail = chainTopHeight > 0 &&
-            Number(stakeCache.lastScannedHeight || 0) >= rollbackFrom &&
-            (Number(stakeCache.lastScannedHeight || 0) > chainTopHeight || !!tailRefresh.changed);
-        if (shouldRollbackTail) {
-            console.warn(`[Stake Cache] Rolling back tail from ${rollbackFrom} before rescan (lastScannedHeight=${stakeCache.lastScannedHeight}, daemonTop=${chainTopHeight}, tailChanged=${!!tailRefresh.changed})`);
-            rollbackStakeCacheFromHeight(rollbackFrom);
-            markStakeCacheChanged();
-            await saveStakeCache();
-        }
+            currentLastScanned >= rollbackFrom &&
+            (chainShrank || !!tailRefresh.changed);
+        const scanFromHeight = shouldRollbackTail
+            ? Math.min(currentLastScanned, Math.max(0, rollbackFrom - 1))
+            : currentLastScanned;
 
         const files = await fs.readdir(CACHE_DIR).catch(() => []);
         const binFiles = files
             .filter(f => f.match(/blocks-(\d+)-(\d+)\.bin$/))
             .map(f => {
                 const m = f.match(/blocks-(\d+)-(\d+)\.bin$/);
-                const end = parseInt(m[2]);
+                const start = parseInt(m[1], 10);
+                const end = parseInt(m[2], 10);
                 return {
                     file: f,
-                    start: parseInt(m[1]),
+                    start,
                     end,
                     scanEnd: capHeightToKnownChainTop(end, chainHeight)
                 };
             })
-            .filter(f => f.scanEnd > stakeCache.lastScannedHeight)
+            .filter(f => f.start <= f.scanEnd && f.scanEnd > scanFromHeight)
             .sort((a, b) => a.start - b.start);
 
         if (binFiles.length === 0) {
-            console.log('[Stake Cache] No new BIN files to scan');
+            if (chainShrank) {
+                console.warn(`[Stake Cache] Rolling back tail from ${rollbackFrom} (chain shrank: lastScannedHeight=${currentLastScanned}, daemonTop=${chainTopHeight}, no replacement bin)`);
+                rollbackStakeCacheFromHeight(rollbackFrom);
+                markStakeCacheChanged();
+                await saveStakeCache();
+            } else {
+                console.log('[Stake Cache] No new BIN files to scan');
+            }
             return;
         }
 
+        if (shouldRollbackTail) {
+            console.log(`[Stake Cache] Refreshing tail from ${rollbackFrom} atomically (lastScannedHeight=${currentLastScanned}, daemonTop=${chainTopHeight}, tailChanged=${!!tailRefresh.changed})`);
+        }
         console.log(`[Stake Cache] Scanning ${binFiles.length} BIN files for STAKE transactions...`);
+        let pendingTailRollback = shouldRollbackTail;
         let newStakes = 0;
-        const previousScannedHeight = stakeCache.lastScannedHeight;
-        let maxHeight = previousScannedHeight;
+        let mutated = false;
         let txCount = 0;
 
         for (const binFile of binFiles) {
             const binPath = path.join(CACHE_DIR, binFile.file);
             const stakes = await extractStakesFromBin(binPath, binFile.start);
             txCount += stakes.txCount || 0;
+
+            if (pendingTailRollback && !(stakes.blocksParsed > 0)) {
+                if (chainShrank) {
+                    console.warn(`[Stake Cache] Tail parse failed while chain shrank; rolling back from ${rollbackFrom}`);
+                    rollbackStakeCacheFromHeight(rollbackFrom);
+                    markStakeCacheChanged();
+                    mutated = true;
+                    pendingTailRollback = false;
+                } else {
+                    console.warn(`[Stake Cache] Tail parse failed for ${binFile.file}; keeping existing tail state through ${stakeCache.lastScannedHeight}`);
+                }
+                break;
+            }
+
             const parsedEnd = getParsedBlockFileEnd(binFile, stakes.blocksParsed);
+            // Atomic tail swap: rollback + re-insert + advance lastScannedHeight with zero awaits in between.
+            if (pendingTailRollback) {
+                rollbackStakeCacheFromHeight(rollbackFrom);
+                pendingTailRollback = false;
+                mutated = true;
+            }
 
             for (const stake of (stakes.stakes || [])) {
                 const key = stake.tx_hash || stake.return_address;
@@ -1751,17 +1800,19 @@ async function updateStakeCache() {
                     stakeCache.stakes.push(stake);
                     stakeCache.returnAddressMap.set(key, stake);
                     newStakes++;
+                    mutated = true;
                 }
             }
 
-            maxHeight = Math.max(maxHeight, parsedEnd);
+            if (parsedEnd > stakeCache.lastScannedHeight) {
+                stakeCache.lastScannedHeight = parsedEnd;
+                mutated = true;
+            }
+            if (mutated) {
+                markStakeCacheChanged();
+            }
             if (parsedEnd < binFile.scanEnd) break;
             await new Promise(resolve => setImmediate(resolve));
-        }
-
-        stakeCache.lastScannedHeight = maxHeight;
-        if (newStakes > 0 || maxHeight !== previousScannedHeight) {
-            markStakeCacheChanged();
         }
 
         if (newStakes > 0) {
@@ -1770,7 +1821,7 @@ async function updateStakeCache() {
             await saveTimestampCache();
         } else {
             console.log(`[Stake Cache] Scanned ${txCount} TXs, no new stakes found`);
-            if (maxHeight !== previousScannedHeight) {
+            if (mutated || stakeCache.lastScannedHeight !== currentLastScanned) {
                 await saveStakeCache();
             }
             await saveTimestampCache();
@@ -14441,51 +14492,22 @@ let keyImageCache = {
 let keyImageCacheSaveInProgress = false;
 let keyImageCacheSaveAgain = false;
 let keyImageCacheSavePromise = null;
+let keyImageCacheMutationVersion = 0;
+let keyImageCachePersistedVersion = 0;
 
 // --- Precomputed binary spent-index (zero-CPU serving for /get-spent-index.bin) ---
 // One contiguous Buffer holding all records in the exact wire format the .bin endpoint
 // emits: key_image[32 raw bytes] + spend_height u32 LE = 36 bytes/record, sorted by height
 // (same order as keyImageCacheByHeight). Requests are served via binary search over the
 // heights embedded in the buffer + subarray() — no per-record encoding on the hot path.
-const SPENT_INDEX_BIN_RECORD_SIZE = 36;
 let spentIndexBin = { buf: Buffer.alloc(0), len: 0 };
 
-function encodeSpentIndexRecord(buf, offset, item) {
-    if (typeof item.ki === 'string' && item.ki.length === 64) {
-        Buffer.from(item.ki, 'hex').copy(buf, offset, 0, 32);
-    } else {
-        buf.fill(0, offset, offset + 32);
-    }
-    buf.writeUInt32LE((item.h || 0) >>> 0, offset + 32);
-}
-
 function rebuildSpentIndexBin() {
-    const source = keyImageCacheByHeight || [];
-    const buf = Buffer.alloc(source.length * SPENT_INDEX_BIN_RECORD_SIZE);
-    let off = 0;
-    for (const item of source) {
-        encodeSpentIndexRecord(buf, off, item);
-        off += SPENT_INDEX_BIN_RECORD_SIZE;
-    }
-    spentIndexBin = { buf, len: off };
+    spentIndexBin = rebuildSpentIndexBinFrom(keyImageCacheByHeight || []);
 }
 
 function appendSpentIndexBin(items) {
-    if (!items || items.length === 0) return;
-    const extra = items.length * SPENT_INDEX_BIN_RECORD_SIZE;
-    const needed = spentIndexBin.len + extra;
-    if (needed > spentIndexBin.buf.length) {
-        const cap = Math.max(needed, spentIndexBin.buf.length * 2, 1 << 20);
-        const grown = Buffer.alloc(cap);
-        spentIndexBin.buf.copy(grown, 0, 0, spentIndexBin.len);
-        spentIndexBin = { buf: grown, len: spentIndexBin.len };
-    }
-    let off = spentIndexBin.len;
-    for (const item of items) {
-        encodeSpentIndexRecord(spentIndexBin.buf, off, item);
-        off += SPENT_INDEX_BIN_RECORD_SIZE;
-    }
-    spentIndexBin.len = off;
+    spentIndexBin = appendSpentIndexBinInto(spentIndexBin, items);
 }
 
 function spentIndexBinCount() {
@@ -14589,37 +14611,52 @@ async function updateKeyImageCacheInner(opts) {
         const chainTopHeight = getTopBlockHeightFromChainHeight(chainHeight);
         const tailRefresh = await refreshTailBlockCacheFromDaemon(chainHeight, 'key-image-cache-scan');
         const rollbackFrom = getTailChunkStartForHeight(chainTopHeight);
+        const currentLastScanned = Number(keyImageCache.lastScannedHeight || 0);
+        const chainShrank = chainTopHeight > 0 && currentLastScanned > chainTopHeight;
         const shouldRollbackTail = chainTopHeight > 0 &&
-            Number(keyImageCache.lastScannedHeight || 0) >= rollbackFrom &&
-            (Number(keyImageCache.lastScannedHeight || 0) > chainTopHeight || !!tailRefresh.changed);
-        if (shouldRollbackTail) {
-            console.warn(`[Key Image Cache] Rolling back tail from ${rollbackFrom} before rescan (lastScannedHeight=${keyImageCache.lastScannedHeight}, daemonTop=${chainTopHeight}, tailChanged=${!!tailRefresh.changed})`);
-            rollbackKeyImageCacheFromHeight(rollbackFrom);
-            await saveKeyImageCache();
-        }
+            currentLastScanned >= rollbackFrom &&
+            (chainShrank || !!tailRefresh.changed);
+        const scanFromHeight = shouldRollbackTail
+            ? Math.min(currentLastScanned, Math.max(0, rollbackFrom - 1))
+            : currentLastScanned;
 
         const files = await fs.readdir(CACHE_DIR).catch(() => []);
         const binFiles = files
             .filter(f => f.match(/blocks-(\d+)-(\d+)\.bin$/))
             .map(f => {
                 const m = f.match(/blocks-(\d+)-(\d+)\.bin$/);
-                const end = parseInt(m[2]);
+                const start = parseInt(m[1], 10);
+                const end = parseInt(m[2], 10);
                 return {
                     file: f,
-                    start: parseInt(m[1]),
+                    start,
                     end,
                     scanEnd: capHeightToKnownChainTop(end, chainHeight)
                 };
             })
-            .filter(f => f.scanEnd > keyImageCache.lastScannedHeight)
+            .filter(f => f.start <= f.scanEnd && f.scanEnd > scanFromHeight)
             .sort((a, b) => a.start - b.start);
 
-        if (binFiles.length === 0) return;
+        if (binFiles.length === 0) {
+            if (chainShrank) {
+                console.warn(`[Key Image Cache] Rolling back tail from ${rollbackFrom} (chain shrank: lastScannedHeight=${currentLastScanned}, daemonTop=${chainTopHeight}, no replacement bin)`);
+                if (rollbackKeyImageCacheFromHeight(rollbackFrom)) {
+                    await saveKeyImageCache();
+                }
+            } else if (!(opts && opts.skipSave) && keyImageCacheMutationVersion !== keyImageCachePersistedVersion) {
+                await saveKeyImageCache();
+            }
+            return;
+        }
 
+        if (shouldRollbackTail) {
+            console.log(`[Key Image Cache] Refreshing tail from ${rollbackFrom} atomically (lastScannedHeight=${currentLastScanned}, daemonTop=${chainTopHeight}, tailChanged=${!!tailRefresh.changed})`);
+        }
         console.log(`[Key Image Cache] Scanning ${binFiles.length} new block files...`);
-        const previousLastScannedHeight = keyImageCache.lastScannedHeight || 0;
-        let newSpends = 0;
-        const addedEntries = [];
+
+        let pendingTailRollback = shouldRollbackTail;
+        let totalAdded = 0;
+        let mutated = false;
 
         for (const binFile of binFiles) {
             const binPath = path.join(CACHE_DIR, binFile.file);
@@ -14633,62 +14670,75 @@ async function updateKeyImageCacheInner(opts) {
             wasmModule.free_binary_buffer(ptr);
 
             let blocksParsed = 0;
+            let parsedEntries = [];
+            let parseOk = false;
             if (jsonLines) {
                 try {
                     const result = JSON.parse(jsonLines);
-                    if (result.success) blocksParsed = Number(result.stats?.blocks_parsed) || 0;
-                    if (result.success && Array.isArray(result.key_images)) {
-                        for (const entry of result.key_images) {
-                            if (entry.key_image && !keyImageCache.spends.has(entry.key_image)) {
-                                keyImageCache.spends.set(entry.key_image, {
-                                    tx: entry.tx_hash,
-                                    h: entry.height,
-                                    idx: entry.tx_index
-                                });
-                                const byHeightEntry = {
-                                    ki: entry.key_image,
-                                    tx: entry.tx_hash,
-                                    h: entry.height,
-                                    idx: entry.tx_index
-                                };
-                                keyImageCacheByHeight.push(byHeightEntry);
-                                addedEntries.push(byHeightEntry);
-                                newSpends++;
-                            }
+                    if (result.success) {
+                        parseOk = true;
+                        blocksParsed = Number(result.stats?.blocks_parsed) || 0;
+                        if (Array.isArray(result.key_images)) {
+                            parsedEntries = result.key_images;
                         }
                     }
                 } catch (e) {
                     console.error(`[Key Image Cache] Parse error for ${binFile.file}:`, e.message);
                 }
             }
-            const parsedEnd = getParsedBlockFileEnd(binFile, blocksParsed);
-            if (parsedEnd > keyImageCache.lastScannedHeight) {
-                keyImageCache.lastScannedHeight = parsedEnd;
+
+            if (pendingTailRollback && (!parseOk || blocksParsed === 0)) {
+                if (chainShrank) {
+                    console.warn(`[Key Image Cache] Tail parse failed while chain shrank; rolling back from ${rollbackFrom}`);
+                    if (rollbackKeyImageCacheFromHeight(rollbackFrom)) {
+                        mutated = true;
+                    }
+                    pendingTailRollback = false;
+                } else {
+                    console.warn(`[Key Image Cache] Tail parse failed for ${binFile.file}; keeping existing tail state through ${keyImageCache.lastScannedHeight}`);
+                }
+                break;
             }
+
+            const parsedEnd = getParsedBlockFileEnd(binFile, blocksParsed);
+            const applyCutoff = pendingTailRollback ? rollbackFrom : null;
+            const prevHeight = Number(keyImageCache.lastScannedHeight || 0);
+            // Atomic tail swap: rollback + insert + binary buffer swap + height advance in one turn (zero awaits).
+            const swap = replaceSpentIndexTail({
+                spends: keyImageCache.spends,
+                byHeight: keyImageCacheByHeight,
+                bin: spentIndexBin,
+                cutoff: applyCutoff,
+                incomingEntries: parsedEntries,
+                newLastScannedHeight: parsedEnd,
+                currentLastScannedHeight: prevHeight,
+            });
+            keyImageCacheByHeight = swap.byHeight;
+            spentIndexBin = swap.bin;
+            keyImageCache.lastScannedHeight = swap.lastScannedHeight;
+            if (pendingTailRollback) {
+                pendingTailRollback = false;
+            }
+            if (swap.removedCount > 0 || swap.addedCount > 0 || swap.lastScannedHeight !== prevHeight) {
+                keyImageCacheMutationVersion++;
+                mutated = true;
+            }
+            totalAdded += swap.addedCount;
+
             if (parsedEnd < binFile.scanEnd) break;
         }
 
-        if (newSpends > 0) {
-            keyImageCacheByHeight.sort((a, b) => a.h - b.h);
-            // Keep the precomputed binary index in sync: pure tail-append when every new
-            // record is at/above the current encoded tip (the common case — new blocks),
-            // otherwise (out-of-order backfill) re-encode from scratch.
-            addedEntries.sort((a, b) => a.h - b.h);
-            const prevBinCount = spentIndexBinCount();
-            const prevBinMaxHeight = prevBinCount > 0 ? spentIndexBinHeightAt(prevBinCount - 1) : -1;
-            if ((addedEntries[0].h || 0) >= prevBinMaxHeight) {
-                appendSpentIndexBin(addedEntries);
-            } else {
-                rebuildSpentIndexBin();
-            }
-            console.log(`[Key Image Cache] Added ${newSpends} new key images. Total: ${keyImageCache.spends.size}`);
+        if (totalAdded > 0) {
+            console.log(`[Key Image Cache] Added ${totalAdded} new key images. Total: ${keyImageCache.spends.size}`);
+        } else if (mutated) {
+            console.log(`[Key Image Cache] Advanced scanned height to ${keyImageCache.lastScannedHeight} (no new key images)`);
         }
-        const heightAdvanced = (keyImageCache.lastScannedHeight || 0) > previousLastScannedHeight;
-        if (heightAdvanced || newSpends > 0) {
-            if (heightAdvanced && newSpends === 0) {
-                console.log(`[Key Image Cache] Advanced scanned height to ${keyImageCache.lastScannedHeight} (no new key images)`);
-            }
-            if (!(opts && opts.skipSave)) await saveKeyImageCache();
+
+        const shouldSave = chainShrank
+            ? mutated
+            : (!(opts && opts.skipSave) && (mutated || keyImageCacheMutationVersion !== keyImageCachePersistedVersion));
+        if (shouldSave) {
+            await saveKeyImageCache();
         }
 
     } catch (e) {
@@ -14742,6 +14792,7 @@ async function saveKeyImageCacheOnce() {
 
     let tempFilename = null;
     try {
+        const versionAtStart = keyImageCacheMutationVersion;
         const chainHeight = await getCurrentChainHeightForCache().catch(() => 0);
         const persistedLastScannedHeight = chainHeight > 0
             ? capHeightToKnownChainTop(keyImageCache.lastScannedHeight, chainHeight)
@@ -14761,6 +14812,7 @@ async function saveKeyImageCacheOnce() {
         await writeChunk(stream, ']}');
         await endStream(stream);
         await fs.rename(tempFilename, KEY_IMAGE_CACHE_FILE);
+        keyImageCachePersistedVersion = Math.max(keyImageCachePersistedVersion, versionAtStart);
         console.log(`[Key Image Cache] Saved ${keyImageCache.spends.size} entries to disk.`);
     } catch (e) {
         if (tempFilename) await fs.unlink(tempFilename).catch(() => {});
@@ -14770,21 +14822,22 @@ async function saveKeyImageCacheOnce() {
 
 function rollbackKeyImageCacheFromHeight(fromHeight) {
     const cutoff = Math.max(0, Math.floor(fromHeight));
-    let removed = 0;
     const previousLastScannedHeight = keyImageCache.lastScannedHeight;
-    for (const [ki, v] of keyImageCache.spends.entries()) {
-        if ((v.h || 0) >= cutoff) { keyImageCache.spends.delete(ki); removed++; }
-    }
-    const lengthBeforeRollback = keyImageCacheByHeight.length;
-    keyImageCacheByHeight = keyImageCacheByHeight.filter((e) => (e.h || 0) < cutoff);
-    if (removed > 0 || keyImageCacheByHeight.length !== lengthBeforeRollback) {
-        rebuildSpentIndexBin();
-    }
-    if (keyImageCache.lastScannedHeight >= cutoff) {
-        keyImageCache.lastScannedHeight = Math.max(0, cutoff - 1);
-    }
-    if (removed > 0 || keyImageCache.lastScannedHeight !== previousLastScannedHeight) {
-        console.log('[REORG] Rolled back ' + removed + ' spent key image(s) at/above height ' + cutoff + '; lastScannedHeight=' + keyImageCache.lastScannedHeight);
+    const swap = replaceSpentIndexTail({
+        spends: keyImageCache.spends,
+        byHeight: keyImageCacheByHeight,
+        bin: spentIndexBin,
+        cutoff,
+        incomingEntries: [],
+        newLastScannedHeight: null,
+        currentLastScannedHeight: previousLastScannedHeight,
+    });
+    keyImageCacheByHeight = swap.byHeight;
+    spentIndexBin = swap.bin;
+    keyImageCache.lastScannedHeight = swap.lastScannedHeight;
+    if (swap.removedCount > 0 || keyImageCache.lastScannedHeight !== previousLastScannedHeight) {
+        keyImageCacheMutationVersion++;
+        console.log('[REORG] Rolled back ' + swap.removedCount + ' spent key image(s) at/above height ' + cutoff + '; lastScannedHeight=' + keyImageCache.lastScannedHeight);
         return true;
     }
     return false;

@@ -41,6 +41,7 @@
           "utils/salpayRelay.cjs",
           "utils/epeeBlocksMerge.cjs",
           "utils/cspChunkSpan.cjs",
+          "utils/spentIndexTail.cjs",
           "mempool-poller.cjs",
           "utils/auditWireCacheMigration.cjs",
           "utils/auditPeriods.json",

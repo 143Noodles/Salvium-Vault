@@ -74,10 +74,15 @@ describe('block-file scans only vouch for blocks they parsed', () => {
     expect(helper).toMatch(/scheduleChunkRegeneration\(binFile\.start, binFile\.end\)/);
     const keyImages = functionBody('updateKeyImageCacheInner');
     expect(keyImages).toMatch(/blocksParsed = Number\(result\.stats\?\.blocks_parsed\)/);
-    expect(keyImages).toMatch(/keyImageCache\.lastScannedHeight = parsedEnd;[\s\S]*?if \(parsedEnd < binFile\.scanEnd\) break;/);
+    expect(keyImages).toMatch(/newLastScannedHeight: parsedEnd[\s\S]*?keyImageCache\.lastScannedHeight = swap\.lastScannedHeight;[\s\S]*?if \(parsedEnd < binFile\.scanEnd\) break;/);
     expect(keyImages).not.toMatch(/lastScannedHeight = binFile\.scanEnd/);
-    const stakes = functionBody('updateStakeCache');
-    expect(stakes).toMatch(/maxHeight = Math\.max\(maxHeight, parsedEnd\);\s*if \(parsedEnd < binFile\.scanEnd\) break;/);
+    // Must not roll back and persist the tail before reading/parsing the refreshed bin file.
+    expect(keyImages).not.toMatch(/if \(shouldRollbackTail\) \{[^}]*rollbackKeyImageCacheFromHeight/);
+    expect(keyImages).not.toMatch(/if \(shouldRollbackTail\) \{[^}]*saveKeyImageCache/);
+    const stakes = functionBody('updateStakeCacheInner');
+    expect(stakes).toMatch(/stakeCache\.lastScannedHeight = parsedEnd;[\s\S]*?if \(parsedEnd < binFile\.scanEnd\) break;/);
+    expect(stakes).not.toMatch(/if \(shouldRollbackTail\) \{[^}]*rollbackStakeCacheFromHeight/);
+    expect(stakes).not.toMatch(/if \(shouldRollbackTail\) \{[^}]*saveStakeCache/);
     expect(functionBody('extractStakesFromBin')).toMatch(/return \{ stakes, txCount, blocksParsed \};/);
   });
 });
