@@ -121,6 +121,8 @@ describe('desktop signed content updater', () => {
   it.skipIf(!publishedManifestFixture || !publishedArchiveFixture)(
     'accepts and activates the exact production-key publisher artifact',
     async () => {
+      // Check the actual release against the shell we ship, independent of the manifest.
+      shellVersion = JSON.parse(fs.readFileSync(path.resolve('desktop/package.json'), 'utf8')).version;
       updater._test.setPublicKeyForTests(productionPublicKey);
       const floor = path.join(userDataDir, 'bundled');
       fs.mkdirSync(floor, { recursive: true });

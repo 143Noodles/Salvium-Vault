@@ -93,7 +93,7 @@ i18n
     },
 
     // Ensure synchronous initialization
-    initImmediate: false
+    initAsync: false
   });
 
 // Helper to change language and persist

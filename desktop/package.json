@@ -2,7 +2,7 @@
   "name": "salvium-vault-desktop",
   "productName": "Salvium Vault",
   "desktopName": "salvium-vault-desktop.desktop",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Salvium Vault Desktop Wallet",
   "private": true,
   "main": "main.js",
@@ -129,11 +129,19 @@
     "axios": "1.21.1",
     "cors": "2.8.5",
     "express": "4.22.3",
-    "tar": "7.5.22"
+    "tar": "8.1.8"
   },
   "homepage": "https://salvium.io",
   "author": {
     "name": "Salvium",
     "email": "143Noodles@users.noreply.github.com"
+  },
+  "overrides": {
+    "tar": "$tar",
+    "@electron/asar": "4.3.4",
+    "minimatch@>=7 <11": "11.0.13",
+    "rimraf@2.6.3": {
+      "glob": "14.0.9"
+    }
   }
 }

@@ -26,6 +26,7 @@ import { isNativeAndroid } from '../utils/runtime';
 import {
    checkForContentUpdates,
    getContentUpdateStatus,
+   hasContentUpdatePlugin,
    type ContentUpdateStatus,
 } from '../utils/contentUpdate';
 
@@ -152,6 +153,8 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
    const wallet = useWallet();
    const [isRescanning, setIsRescanning] = useState(false);
    const nativeAndroid = isNativeAndroid();
+   const updatePluginAvailable = hasContentUpdatePlugin();
+   const [contentUpdateError, setContentUpdateError] = useState(false);
    const [contentUpdateStatus, setContentUpdateStatus] = useState<ContentUpdateStatus | null>(null);
    const [checkingContentUpdate, setCheckingContentUpdate] = useState(false);
 
@@ -208,9 +211,9 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
    }, []);
 
    React.useEffect(() => {
-      if (!nativeAndroid) return;
-      void getContentUpdateStatus().then(setContentUpdateStatus).catch(() => setContentUpdateStatus(null));
-   }, [nativeAndroid]);
+      if (!updatePluginAvailable) return;
+      void getContentUpdateStatus().then(setContentUpdateStatus).catch(() => setContentUpdateError(true));
+   }, [updatePluginAvailable]);
 
    // Protect the entire seed-reveal flow (including a temporarily visible
    // password), plus backup export, from screenshots and task previews.
@@ -309,11 +312,15 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
    };
 
    const handleContentUpdateCheck = async () => {
-      if (checkingContentUpdate) return;
+      if (checkingContentUpdate || !updatePluginAvailable || contentUpdateStatus?.enabled === false) return;
       setCheckingContentUpdate(true);
+      setContentUpdateError(false);
       try {
-         await checkForContentUpdates();
+         const result = await checkForContentUpdates();
+         setContentUpdateError(!result.ok);
          setContentUpdateStatus(await getContentUpdateStatus());
+      } catch {
+         setContentUpdateError(true);
       } finally {
          setCheckingContentUpdate(false);
       }
@@ -817,10 +824,17 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                            <div className="min-w-0">
                               <h4 className="text-white font-medium mb-1">Wallet updates</h4>
                               <p className={`${isMobileOrTablet ? 'text-[13px] leading-5' : 'text-sm'} text-text-muted`}>
-                                 {contentUpdateStatus
-                                    ? `App ${contentUpdateStatus.shellVersion} · Wallet ${contentUpdateStatus.contentVersion}`
-                                    : 'Check for a signed wallet update.'}
+                                 {!updatePluginAvailable
+                                    ? 'Update the Android app to enable signed wallet updates.'
+                                    : contentUpdateStatus
+                                       ? `App ${contentUpdateStatus.shellVersion} · Wallet ${contentUpdateStatus.contentVersion}`
+                                       : 'Check for a signed wallet update.'}
                               </p>
+                              {contentUpdateError && (
+                                 <p role="alert" className="text-xs leading-4 text-accent-warning mt-1">
+                                    Could not check for wallet updates. Try again later.
+                                 </p>
+                              )}
                               {contentUpdateStatus && !contentUpdateStatus.enabled && (
                                  <p className="text-xs leading-4 text-text-muted mt-1">
                                     Signed wallet-content updates are disabled in this build. APK updates still work normally.
@@ -831,7 +845,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                         <Button
                            variant="secondary"
                            onClick={handleContentUpdateCheck}
-                           disabled={checkingContentUpdate}
+                           disabled={!updatePluginAvailable || checkingContentUpdate || contentUpdateStatus?.enabled === false}
                            className={`${isMobileOrTablet ? 'shrink-0 px-3 py-2 text-xs' : 'px-4 py-2 md:px-6 md:py-2.5'}`}
                         >
                            {checkingContentUpdate ? (

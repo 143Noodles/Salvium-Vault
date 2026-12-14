@@ -1,7 +1,9 @@
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { Capacitor } from "@capacitor/core";
+import * as contentUpdate from "../utils/contentUpdate";
 import SettingsPage from "../components/SettingsPage";
 
 const mockUseWallet = vi.fn();
@@ -57,7 +59,7 @@ describe("SettingsPage Connection & Sync controls", () => {
     });
   });
 
-  afterEach(() => { vi.clearAllMocks(); });
+  afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
 
   const renderPage = () =>
     render(<SettingsPage autoLockEnabled={true} autoLockMinutes={15} onAutoLockChange={vi.fn()} telemetryEnabled={true} onTelemetryChange={vi.fn()} />);
@@ -67,5 +69,32 @@ describe("SettingsPage Connection & Sync controls", () => {
     renderPage();
     expect(screen.getByTestId("node-selector")).toBeTruthy();
     expect(screen.queryByText("settings.connection.scanMode.title")).toBeNull();
+    expect(screen.queryByText("Wallet updates")).toBeNull();
+  });
+
+  it("does not offer a broken update check on Android shells without the plugin", () => {
+    vi.spyOn(Capacitor, "isNativePlatform").mockReturnValue(true);
+    vi.spyOn(Capacitor, "getPlatform").mockReturnValue("android");
+    const getStatus = vi.spyOn(contentUpdate, "getContentUpdateStatus");
+    renderPage();
+    expect(screen.getByText(/Update the Android app/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Check for updates" })).toHaveProperty("disabled", true);
+    expect(getStatus).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed native update check and leaves the control available for retry", async () => {
+    vi.spyOn(Capacitor, "isNativePlatform").mockReturnValue(true);
+    vi.spyOn(Capacitor, "getPlatform").mockReturnValue("android");
+    vi.spyOn(Capacitor, "isPluginAvailable").mockImplementation(name => name === "ContentUpdate");
+    vi.spyOn(contentUpdate, "getContentUpdateStatus").mockResolvedValue({
+      enabled: true, shellVersion: "1.1.3", contentVersion: "0.2.46",
+    });
+    vi.spyOn(contentUpdate, "checkForContentUpdates").mockRejectedValue(new Error("bridge unavailable"));
+    renderPage();
+    await screen.findByText(/App 1.1.3/);
+    const button = screen.getByRole("button", { name: "Check for updates" });
+    fireEvent.click(button);
+    expect(await screen.findByText(/Could not check for wallet updates/)).toBeTruthy();
+    expect(button).toHaveProperty("disabled", false);
   });
 });
