@@ -1,4 +1,10 @@
-// Older desktop shells require this path when verifying signed content.
-// The payment relay is retired. This compatibility file provides no API.
 'use strict';
-module.exports = Object.freeze({});
+
+// Older desktop shells require this module in signed updates. Reject all
+// legacy orders and proofs locally without contacting the merchant.
+module.exports = (req, res) => {
+    res.set('Cache-Control', 'no-store').status(410).json({
+        ok: false,
+        error: 'SalPay has been discontinued. Do not send a payment for this request.',
+    });
+};

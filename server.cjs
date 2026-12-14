@@ -6827,13 +6827,7 @@ function getPublicRequestOrigin(req) {
     return `${proto}://${host}`;
 }
 
-// Retired clients can still submit orders and proofs. Never forward either.
-app.use('/api/salpay', (req, res) => {
-    res.set('Cache-Control', 'no-store').status(410).json({
-        ok: false,
-        error: 'SalPay has been discontinued. Do not send a payment for this request.',
-    });
-});
+app.use('/api/salpay', require('./utils/salpayRelay.cjs'));
 
 const SERVER_BUILD_TIME = new Date().toISOString();
 const SERVER_VERSION = "8.2.16-20260612";
