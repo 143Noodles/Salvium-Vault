@@ -481,7 +481,7 @@ class CSPScanner {
         }
     }
 
-    static WASM_VERSION = '8.2.38-v113c';
+    static WASM_VERSION = '8.2.39-v120';
     static WORKER_VERSION = '623102f8175815484f08cb9df06ae06dcf7f7ea3777be022cd9f55d57b7f8687';
 
     // fetch() with a hard timeout so a stuck/half-open connection can't hang init/scan forever.

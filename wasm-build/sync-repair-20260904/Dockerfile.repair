@@ -8,13 +8,13 @@
 
 FROM emscripten/emsdk:3.1.50@sha256:b6ea0e55fdc95be36427df6df7892d5e5e27f0440cfcf442a55f784aba09a4fa
 
-ARG SALVIUM_SOURCE_COMMIT=162347f3def9317aab4a61bc8cbaae16623069fd
+ARG SALVIUM_SOURCE_COMMIT=7cd03c509079e08264bb5d1639b3e2af40ee83a5
 ARG WASM_FEATURE_FLAGS="-mbulk-memory -msimd128"
 
 LABEL maintainer="Salvium Wallet WASM Port"
 LABEL description="Consolidated WASM build"
 
-RUN apt-get update && apt-get install -y wget python3 clang autoconf automake libtool git \
+RUN apt-get update && apt-get install -y wget python3 cmake clang autoconf automake libtool git \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
@@ -112,10 +112,12 @@ COPY src/ /workspace/src/
 # ============================================================================
 # Production core = pinned commit + the recorded production patch (deployed-core.patch)
 # + the audit index width repair. This replaces the older source-overrides set.
-COPY deployed-core.patch audit-index-width.patch /workspace/
+COPY deployed-core.patch audit-index-width.patch carrot-input-selection-shortfall.patch /workspace/
 RUN cd /workspace/salvium \
     && patch -p1 < /workspace/deployed-core.patch \
-    && patch -p1 < /workspace/audit-index-width.patch
+    && patch -p1 < /workspace/audit-index-width.patch \
+    && patch -p1 < /workspace/carrot-input-selection-shortfall.patch \
+    && cmake -P cmake/ApplyRapidJsonSecurityPatches.cmake
 
 # ============================================================================
 # PATCH: Replace threadpool with its WASM-safe implementation
@@ -133,7 +135,7 @@ ENV INCLUDE_FLAGS="-I/workspace/src/shadow_headers \
     -I/workspace/salvium/src/wallet \
     -I/workspace/salvium/contrib/epee/include \
     -I/workspace/salvium/external/easylogging++ \
-    -I/workspace/salvium/external/rapidjson/include \
+    -I/workspace/salvium/generated/rapidjson/include \
     -I/workspace/salvium/external \
     -I/workspace/salvium/external/mx25519/include \
     -I/workspace/salvium/external/supercop/include \
@@ -496,14 +498,11 @@ RUN echo "=== Compiling common/aligned.c ===" \
     && echo "aligned.c compiled"
 
 # ============================================================================
-# REMOVE OBJECTS THAT ARE NOT PART OF THE PRODUCTION LINK
-# ============================================================================
-RUN rm -f /workspace/build/carrot_scan_unsafe.o \
-          /workspace/build/scanning_tools.o \
-          /workspace/build/carrot_payment_proposal.o \
-    && echo "Removed stale .o files"
+# v1.2.0 now compiles these sources separately from tx_builder.cpp.
+RUN em++ ${COMPILE_FLAGS} ${INCLUDE_FLAGS} ${DEFINE_FLAGS} -c /workspace/salvium/src/carrot_core/scan_unsafe.cpp -o /workspace/build/carrot_scan_unsafe.o \
+    && em++ ${COMPILE_FLAGS} ${INCLUDE_FLAGS} ${DEFINE_FLAGS} -c /workspace/salvium/src/wallet/scanning_tools.cpp -o /workspace/build/scanning_tools.o \
+    && em++ ${COMPILE_FLAGS} ${INCLUDE_FLAGS} ${DEFINE_FLAGS} -c /workspace/salvium/src/carrot_core/payment_proposal.cpp -o /workspace/build/carrot_payment_proposal.o
 
-# ============================================================================
 # LINK FINAL WASM OUTPUT
 # ============================================================================
 RUN echo "=== Linking final WASM binary ===" \
@@ -526,7 +525,7 @@ RUN echo "=== Linking final WASM binary ===" \
        -s SHARED_MEMORY=0 \
        -s PTHREAD_POOL_SIZE=0 \
        -s ALLOW_MEMORY_GROWTH=1 \
-       -s INITIAL_MEMORY=268435456 \
+       -s INITIAL_MEMORY=67108864 \
        -s PROXY_TO_PTHREAD=0 \
        -s DYNAMIC_EXECUTION=0 \
        -s MODULARIZE=1 \

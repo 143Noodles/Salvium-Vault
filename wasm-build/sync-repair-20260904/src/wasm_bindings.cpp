@@ -285,7 +285,7 @@ int donna64_ge_scalarmult(unsigned char *r, const unsigned char *p,
 using namespace emscripten;
 
 static const char *WASM_VERSION =
-  "5.54.19-hf14-v113c";
+  "5.54.20-hf14-v120";
 
 #define WASM_DEBUG_LOGGING 0
 #if WASM_DEBUG_LOGGING

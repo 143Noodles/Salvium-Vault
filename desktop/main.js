@@ -621,9 +621,9 @@ function probeNode(baseUrl, timeoutMs) {
 // Matches the sidecar's runtime staleness window (NODE_STALE_BLOCKS).
 const LOCAL_NODE_MAX_LAG_BLOCKS = 4;
 const SEED_NODES_FOR_TIP = [
-  'http://seed01.salvium.io:19081',
-  'http://seed02.salvium.io:19081',
-  'http://seed03.salvium.io:19081',
+  'http://seed1.salvium.network:19081',
+  'http://seed2.salvium.network:19081',
+  'http://seed3.salvium.network:19081',
 ];
 
 // A local daemon is only auto-adopted when it is CONFIRMED functional: fully

@@ -1,6 +1,6 @@
 import '../wallet/wasm-feature-detect.js';
 
-export const WASM_CACHE_VERSION = '8.2.38-v113c';
+export const WASM_CACHE_VERSION = '8.2.39-v120';
 
 export type WasmVariant = 'simd' | 'baseline';
 

@@ -2,7 +2,7 @@
   "name": "salvium-vault-desktop",
   "productName": "Salvium Vault",
   "desktopName": "salvium-vault-desktop.desktop",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Salvium Vault Desktop Wallet",
   "private": true,
   "main": "main.js",

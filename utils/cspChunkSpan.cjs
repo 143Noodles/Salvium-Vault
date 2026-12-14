@@ -46,10 +46,8 @@ function readCspRecordSpan(buf) {
     return span;
 }
 
-// The genesis chunk is a known empty placeholder; every other chunk must parse exactly and
-// cover its whole nominal range.
+// All chunks, including the first, must contain the whole requested range.
 function isCspChunkComplete(span, chunkStart, chunkEnd) {
-    if (chunkStart === 0) return true;
     return !!span && span.exact && span.txCount > 0 &&
         span.firstHeight === chunkStart && span.lastHeight === chunkEnd;
 }

@@ -80,7 +80,7 @@ export const SUBADDRESS_OWNERSHIP_CACHE_VERSION = '8.2.22-v113c-dual-wasm-202607
 // CSPScanner.js changes independently of the WASM asset. Pin the script URL to
 // its exact bytes so a long-lived wallet cannot reuse an immutable pre-hardening
 // scanner from a prior deploy and silently fall back to blob workers.
-export const CSP_SCANNER_SCRIPT_SHA256 = '6c9877a8929e6bbb6b67c37963eea013eaade8f9a05500953988f7074eabbca9';
+export const CSP_SCANNER_SCRIPT_SHA256 = 'baf3c4c23d7598fa2182cb1ab8c7e9b75b7f2fe6de4974b6f73f8325e4dc794a';
 
 interface CachedSubaddressOwnership {
   walletKey: string;

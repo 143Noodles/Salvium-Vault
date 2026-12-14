@@ -60,12 +60,12 @@ describe('WASM feature routing', () => {
 });
 
 describe('validated fallback artifact integration', () => {
-  it('installs the atomic v1.1.3c SIMD and baseline pair', () => {
-    expect(WASM_CACHE_VERSION).toBe('8.2.38-v113c');
-    expect(sha256('wallet/SalviumWallet.js')).toBe('66999f402264f2774f0dd01802b72097cb494f6402528ad3ee9ae369fc04e95c');
-    expect(sha256('wallet/SalviumWallet.wasm')).toBe('224c31d87629e2f0a4cbafff65cd5cd32a1d2aaacc7b23c649e86fbc33bded68');
-    expect(sha256('wallet/SalviumWalletBaseline.js')).toBe('20fb62d1de4a864c6c59ca3db9b996506877b8c71c297b03dc44549546c480aa');
-    expect(sha256('wallet/SalviumWalletBaseline.wasm')).toBe('8ec154747e03d65d32df030a462e6af4cd7e22abe379097a1b7895574803ffb2');
+  it('installs the atomic v1.2.0 SIMD and baseline pair', () => {
+    expect(WASM_CACHE_VERSION).toBe('8.2.39-v120');
+    expect(sha256('wallet/SalviumWallet.js')).toBe('64520d0d9c382106baab18123c0cf85349e8cdae9b34b2c337bf7b05be4cafeb');
+    expect(sha256('wallet/SalviumWallet.wasm')).toBe('ef92a129fdf6d90d6ec2dcb9ee80f2c710b934f486a591936846416e82b9dfd8');
+    expect(sha256('wallet/SalviumWalletBaseline.js')).toBe('54723df1bfa23472168699eb016e2b5cec6fc5f2b5c0346f51eab2c34904af6a');
+    expect(sha256('wallet/SalviumWalletBaseline.wasm')).toBe('a1de83fd4790376df81d24d0aae3817f28cad5ca8113f1e9cdb42e356ccd912a');
   });
 
   it('excludes native test instrumentation from both release variants', () => {
@@ -96,8 +96,8 @@ describe('validated fallback artifact integration', () => {
 
     expect(server).toContain("getConfiguredWasmAssetInfo('SalviumWalletBaseline.wasm')");
     expect(server).toContain("getConfiguredWasmAssetInfo('SalviumWalletBaseline.js')");
-    expect(server).toContain("const SALVIUM_WASM_RUNTIME_RELEASE = 'v1.1.3c'");
-    expect(server).toContain("const SALVIUM_WASM_RUNTIME_BUILD = '5.54.19-hf14-v113c'");
+    expect(server).toContain("const SALVIUM_WASM_RUNTIME_RELEASE = 'v1.2.0'");
+    expect(server).toContain("const SALVIUM_WASM_RUNTIME_BUILD = '5.54.20-hf14-v120'");
     expect(server).toContain('loadedRuntimeVersion.includes(SALVIUM_WASM_RUNTIME_BUILD)');
     expect(server).toContain('hf13-v1.1.3c-asset-index-20260709');
     expect(server).toContain('responseOuts[i].output_id = lookupOutputs[i].index');
@@ -117,7 +117,7 @@ describe('validated fallback artifact integration', () => {
     expect(scanner).toContain('encodeURIComponent(CSPScanner.WORKER_VERSION)');
     expect(server).toContain("'Cache-Control', 'private, no-store, no-cache, must-revalidate, proxy-revalidate'");
     expect(serviceWorker).toContain(`const WASM_VERSION = '${WASM_CACHE_VERSION}'`);
-    expect(serviceWorker).toContain("const WASM_CACHE = 'salvium-wasm-v43'");
+    expect(serviceWorker).toContain("const WASM_CACHE = 'salvium-wasm-v44'");
   });
 
   it('routes fallback state through all three worker surfaces', () => {

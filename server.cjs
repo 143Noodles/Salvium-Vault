@@ -1083,8 +1083,8 @@ async function getUsableCspBundleChunks({ includeData = false } = {}) {
                 skippedInvalid++;
                 continue;
             }
-            // A 12-byte non-genesis chunk is an empty placeholder; serving it would make clients treat unscanned ranges as scanned.
-            if (parsed.start > 0 && txCount === 0 && stat.size <= 12) {
+            // A header-only chunk would make clients treat an unscanned range as scanned.
+            if (txCount === 0 && stat.size <= 12) {
                 skippedInvalid++;
                 continue;
             }
@@ -1171,8 +1171,8 @@ const TIMESTAMP_CACHE_FILE = path.join(CACHE_DIR, 'block-timestamps.json');
 const GLOBAL_DAEMON_URL = process.env.SALVIUM_RPC_URL || 'http://salvium:19081';
 const GLOBAL_DAEMON_BASE_URL = GLOBAL_DAEMON_URL.replace(/\/$/, '');
 const DEFAULT_WASM_BASENAME = 'SalviumWallet';
-const SALVIUM_WASM_RUNTIME_RELEASE = 'v1.1.3c';
-const SALVIUM_WASM_RUNTIME_BUILD = '5.54.19-hf14-v113c';
+const SALVIUM_WASM_RUNTIME_RELEASE = 'v1.2.0';
+const SALVIUM_WASM_RUNTIME_BUILD = '5.54.20-hf14-v120';
 const SALVIUM_WASM_BASENAME = String(process.env.SALVIUM_WASM_BASENAME || inferWasmBasenameFromNetwork(SALVIUM_NETWORK))
     .replace(/\.(js|wasm)$/i, '')
     .replace(/\.worker$/i, '') || inferWasmBasenameFromNetwork(SALVIUM_NETWORK);
@@ -1341,6 +1341,7 @@ let stakeCache = {
     returnAddressMap: new Map()
 };
 let stakeCacheRevision = 0;
+let stakeCachePersistedRevision = 0;
 let stakeCacheRebuildInProgress = false; // coalesces concurrent manual rebuilds
 let stakeCacheChainHeight = 0;
 let stakeCacheChainHeightAt = 0;
@@ -1631,6 +1632,7 @@ async function loadStakeCache() {
             }
 
             markStakeCacheChanged();
+            stakeCachePersistedRevision = stakeCacheRevision;
             console.log(`[Stake Cache] Loaded ${stakeCache.stakes.length} stakes, scanned to height ${stakeCache.lastScannedHeight}`);
         } else {
             console.log('[Stake Cache] No cache file found, will build from TXI files');
@@ -1650,12 +1652,14 @@ async function saveStakeCache() {
             console.warn(`[Stake Cache] Persisting capped lastScannedHeight ${persistedLastScannedHeight} instead of ${stakeCache.lastScannedHeight}`);
             stakeCache.lastScannedHeight = persistedLastScannedHeight;
         }
+        const revision = stakeCacheRevision;
         const data = JSON.stringify({
             version: stakeCache.version,
             lastScannedHeight: persistedLastScannedHeight,
             stakes: stakeCache.stakes
         });
         await atomicWriteFile(STAKE_CACHE_FILE, data, 'utf8');
+        stakeCachePersistedRevision = revision;
         console.log(`[Stake Cache] Saved ${stakeCache.stakes.length} stakes to disk`);
     } catch (err) {
         console.error('[Stake Cache] Error saving cache:', err.message);
@@ -1695,17 +1699,17 @@ function rollbackStakeCacheFromHeight(fromHeight) {
 
 let stakeCacheUpdateInFlight = false;
 
-async function updateStakeCache() {
+async function updateStakeCache(opts) {
     if (stakeCacheUpdateInFlight) return;
     stakeCacheUpdateInFlight = true;
     try {
-        return await updateStakeCacheInner();
+        return await updateStakeCacheInner(opts);
     } finally {
         stakeCacheUpdateInFlight = false;
     }
 }
 
-async function updateStakeCacheInner() {
+async function updateStakeCacheInner(opts) {
     if (!wasmModuleReady || !wasmModule) {
         console.log('[Stake Cache] WASM not ready, skipping update');
         return;
@@ -1717,9 +1721,12 @@ async function updateStakeCacheInner() {
     }
 
     try {
-        const chainHeight = await getCurrentChainHeightForCache().catch(() => 0);
+        // The watcher already fetched and saved the canonical chunk before notifying clients.
+        const chainHeight = opts?.refreshedHeight || await getCurrentChainHeightForCache().catch(() => 0);
         const chainTopHeight = getTopBlockHeightFromChainHeight(chainHeight);
-        const tailRefresh = await refreshTailBlockCacheFromDaemon(chainHeight, 'stake-cache-scan');
+        const tailRefresh = opts?.refreshedHeight
+            ? { changed: true }
+            : await refreshTailBlockCacheFromDaemon(chainHeight, 'stake-cache-scan');
         const rollbackFrom = getTailChunkStartForHeight(chainTopHeight);
         const currentLastScanned = Number(stakeCache.lastScannedHeight || 0);
         const chainShrank = chainTopHeight > 0 && currentLastScanned > chainTopHeight;
@@ -1753,8 +1760,9 @@ async function updateStakeCacheInner() {
                 rollbackStakeCacheFromHeight(rollbackFrom);
                 markStakeCacheChanged();
                 await saveStakeCache();
-            } else {
-                console.log('[Stake Cache] No new BIN files to scan');
+            } else if (!opts?.skipSave) {
+                if (stakeCachePersistedRevision !== stakeCacheRevision) await saveStakeCache();
+                await saveTimestampCache();
             }
             return;
         }
@@ -1817,13 +1825,11 @@ async function updateStakeCacheInner() {
 
         if (newStakes > 0) {
             console.log(`[Stake Cache] Scanned ${txCount} TXs, found ${newStakes} new stakes, total: ${stakeCache.stakes.length}`);
-            await saveStakeCache();
-            await saveTimestampCache();
         } else {
             console.log(`[Stake Cache] Scanned ${txCount} TXs, no new stakes found`);
-            if (mutated || stakeCache.lastScannedHeight !== currentLastScanned) {
-                await saveStakeCache();
-            }
+        }
+        if (chainShrank || !opts?.skipSave) {
+            if (stakeCachePersistedRevision !== stakeCacheRevision) await saveStakeCache();
             await saveTimestampCache();
         }
     } catch (err) {
@@ -2500,7 +2506,8 @@ async function startRealtimeBlockWatcher() {
             // Seed the tip chunk: after downtime/sleep the on-disk tail chunk is
             // stale and its recorded coverage may be gone; one regen records exact
             // coverage before clients scan. Off the boot path deliberately.
-            updateLatestCspChunk(lastKnownHeight, lastKnownHeight).catch((seedErr) => {
+            const tipHeight = lastKnownHeight - 1;
+            updateLatestCspChunk(tipHeight, tipHeight).catch((seedErr) => {
                 console.warn('[Realtime-Watcher] Boot tail-chunk seed failed:', seedErr.message);
             });
         }
@@ -2631,6 +2638,9 @@ async function checkForNewBlocks() {
                 await updateKeyImageCache({ skipSave: true });
             } catch (err) {
                 console.warn('[Key Image Cache] Per-block update failed:', err && err.message);
+            }
+            if (!DESKTOP_SIDECAR) {
+                await updateStakeCache({ refreshedHeight: currentHeight, skipSave: true });
             }
             broadcastNewBlock(prevHeight + 1, currentHeight, chunkStart, chunkEnd);
 
@@ -3242,7 +3252,7 @@ async function getCspFromCache(startHeight, endHeight) {
                 return null;
             }
             const txCount = data.length >= 12 ? data.readUInt32LE(8) : 0;
-            if (startHeight > 0 && txCount === 0 && data.length <= 12) {
+            if (txCount === 0 && data.length <= 12) {
                 console.log(`[CSP-Cache] Invalidating empty placeholder cache: ${filename}`);
                 try {
                     await fs.unlink(filename);
@@ -3290,7 +3300,7 @@ async function saveCspToCache(startHeight, endHeight, cspBuffer) {
         console.log(`[CSP-Cache] Save skipped - empty buffer for ${startHeight}-${endHeight}`);
         return false;
     }
-    if (startHeight > 0 && cspBuffer.length <= 12) {
+    if (cspBuffer.length <= 12) {
         let txCount = 0;
         try {
             txCount = cspBuffer.length >= 12 ? cspBuffer.readUInt32LE(8) : 0;
@@ -5429,12 +5439,21 @@ const GETBLOCKS_DAEMON_MAX_COUNT = 1000;
 const GETBLOCKS_MAX_PAGES = 8;
 
 async function fetchBlocksFromDaemon(startHeight, endHeight) {
-    const first = await fetchBlocksPageFromDaemon(startHeight);
-    let info;
-    try {
-        info = readGetBlocksPage(first);
-    } catch (_) {
-        return first;
+    // A synced, pruned node can serve the tip but lack old transaction blobs.
+    // Fetch a complete range from one node before allowing it into any index.
+    const { response } = await tryRpcNodes(
+        node => fetchBlockRange(node, startHeight, endHeight), 'getblocks.bin'
+    );
+    return response;
+}
+
+async function fetchBlockRange(node, startHeight, endHeight) {
+    // Preserve the daemon's per-request cap even if a wallet asks for more.
+    endHeight = Math.min(endHeight, startHeight + GETBLOCKS_DAEMON_MAX_COUNT - 1);
+    const first = await fetchBlocksPageFromDaemon(startHeight, node);
+    const info = readGetBlocksPage(first);
+    if (info.blockCount === 0 || info.startHeight !== startHeight) {
+        throw new Error(`Invalid getblocks.bin response for height ${startHeight}`);
     }
     const pages = [first];
     let nextStart = startHeight + info.blockCount;
@@ -5442,17 +5461,14 @@ async function fetchBlocksFromDaemon(startHeight, endHeight) {
     const chainCount = info.currentHeight || 0;
     while (lastCount > 0 && lastCount < GETBLOCKS_DAEMON_MAX_COUNT &&
            nextStart <= endHeight && nextStart < chainCount && pages.length < GETBLOCKS_MAX_PAGES) {
-        let page;
-        try {
-            page = await fetchBlocksPageFromDaemon(nextStart);
-            lastCount = readGetBlocksPage(page).blockCount;
-        } catch (err) {
-            console.warn(`[getblocks] Page at ${nextStart} failed; returning blocks ${startHeight}-${nextStart - 1}:`, err.message);
-            break;
-        }
+        const page = await fetchBlocksPageFromDaemon(nextStart, node);
+        lastCount = readGetBlocksPage(page).blockCount;
         if (lastCount === 0) break;
         pages.push(page);
         nextStart += lastCount;
+    }
+    if (nextStart <= endHeight && nextStart < chainCount) {
+        throw new Error(`Incomplete getblocks.bin range at ${nextStart}`);
     }
     if (pages.length === 1) return first;
     const merged = mergeGetBlocksPages(pages, startHeight, endHeight);
@@ -5460,7 +5476,7 @@ async function fetchBlocksFromDaemon(startHeight, endHeight) {
     return merged.buffer;
 }
 
-async function fetchBlocksPageFromDaemon(startHeight) {
+async function fetchBlocksPageFromDaemon(startHeight, node) {
     // Never ask the daemon for blocks at/past its tip: monerod-lineage daemons
     // score such bin requests as host failures and can auto-ban this server
     // (vault+vault-test were banned this way on 2026-07-03). lastKnownHeight is
@@ -5469,8 +5485,7 @@ async function fetchBlocksPageFromDaemon(startHeight) {
     if (Number.isFinite(knownCount) && knownCount > 0 && startHeight >= knownCount) {
         throw new Error(`suppressed past-tip getblocks.bin request (start ${startHeight} >= known height ${knownCount})`);
     }
-    const DAEMON_URL = pickDaemonNode();
-    const daemonBaseUrl = DAEMON_URL.replace(/\/$/, '');
+    const daemonBaseUrl = node.replace(/\/$/, '');
     const targetUrl = `${daemonBaseUrl}/getblocks.bin`;
 
     const PORTABLE_STORAGE_FORMAT_VER = 1;
@@ -5528,9 +5543,22 @@ async function fetchBlocksPageFromDaemon(startHeight) {
     parts.push(writeFieldName('requested_info'));
     parts.push(Buffer.from([SERIALIZE_TYPE_UINT8]));
     parts.push(Buffer.from([0]));
+    // At height zero the daemon locates the common ancestor using block_ids.
+    // An empty list produces an HTTP 200 response with status "Failed".
+    let blockIds = Buffer.alloc(0);
+    if (startHeight === 0) {
+        const header = await axiosInstance.post(`${daemonBaseUrl}/json_rpc`, {
+            jsonrpc: '2.0', id: 'genesis', method: 'get_block_header_by_height', params: { height: 0 }
+        }, { timeout: 10000 });
+        const genesis = header.data?.result?.block_header;
+        if (genesis?.height !== 0 || !/^[a-f0-9]{64}$/i.test(genesis.hash)) {
+            throw new Error('Missing genesis block hash for getblocks.bin');
+        }
+        blockIds = Buffer.from(genesis.hash, 'hex');
+    }
     parts.push(writeFieldName('block_ids'));
     parts.push(Buffer.from([SERIALIZE_TYPE_STRING]));
-    parts.push(writeStringLenVarint(0));
+    parts.push(writeStringLenVarint(blockIds.length), blockIds);
     parts.push(writeFieldName('start_height'));
     parts.push(Buffer.from([SERIALIZE_TYPE_UINT64]));
     const heightBuf = Buffer.alloc(8);
@@ -5894,17 +5922,14 @@ async function proxyVaultRequest(req, res, next) {
     }
 }
 app.use(proxyVaultRequest);
-// getoutsfix5 (historical): pre-HF13 the local daemon carried a read-path patch
-// (PR90) and stock nodes served drifted per-asset indexes, so seeds were opt-in
-// only. Verified 2026-07-03 post-HF13: seeds serve byte-identical
-// get_output_distribution/get_outs for SAL and SAL1 — full fallback is safe while
-// the local daemon runs the official release. If a divergent local patch is ever
-// deployed again, unset SALVIUM_ALLOW_SEED_FALLBACK.
-const SALVIUM_SEED_RPC_NODES = (process.env.SALVIUM_ALLOW_SEED_FALLBACK === '1' || process.env.SALVIUM_ALLOW_PRIVATE_NODES === '1') ? [
-    'http://seed01.salvium.io:19081',
-    'http://seed02.salvium.io:19081',
-    'http://seed03.salvium.io:19081',
-] : [];
+const OFFICIAL_SEED_NODES = {
+    seed1: 'http://seed1.salvium.network:19081',
+    seed2: 'http://seed2.salvium.network:19081',
+    seed3: 'http://seed3.salvium.network:19081',
+};
+const SEED_FALLBACK_RPC_NODES = Object.values(OFFICIAL_SEED_NODES);
+const SALVIUM_SEED_RPC_NODES = (process.env.SALVIUM_ALLOW_SEED_FALLBACK === '1' || process.env.SALVIUM_ALLOW_PRIVATE_NODES === '1')
+    ? SEED_FALLBACK_RPC_NODES : [];
 // Local daemon is always tried first (privacy + speed); the three official
 // Salvium seed nodes are ALWAYS kept as automatic RPC fallback, even when a
 // primary node is pinned via SALVIUM_RPC_URL.
@@ -5947,15 +5972,6 @@ const SEED_SAFE_RPC_METHODS = new Set([
     'get_last_block_header', 'get_block_header_by_height',
     'get_block_header_by_hash', 'get_block_headers_range',
 ]);
-// NOT filtered against RPC_NODES: with SALVIUM_ALLOW_SEED_FALLBACK=1 the seeds
-// are in RPC_NODES too, and filtering left this list empty — which silently
-// disabled the json_rpc proxy's fallback.
-const SEED_FALLBACK_RPC_NODES = [
-    'http://seed01.salvium.io:19081',
-    'http://seed02.salvium.io:19081',
-    'http://seed03.salvium.io:19081',
-];
-
 // Serve a seed-safe read method from the official seeds when the local daemon
 // is unreachable, so wallet priming / chain metadata survive a local outage.
 async function requestSeedFallbackRpc(config, method, originalError) {
@@ -6091,9 +6107,7 @@ const ALLOW_OFFICIAL_SEED_PRESETS =
     // is legitimate (same rationale as SALVIUM_ALLOW_PRIVATE_NODES).
     process.env.SALVIUM_ALLOW_PRIVATE_NODES === '1';
 const OFFICIAL_SEED_NODE_PRESETS = {
-    seed1: 'http://seed01.salvium.io:19081',
-    seed2: 'http://seed02.salvium.io:19081',
-    seed3: 'http://seed03.salvium.io:19081',
+    ...OFFICIAL_SEED_NODES,
 };
 const NODE_PRESETS = {
     local: HOSTED_DAEMON_URL,
@@ -14152,6 +14166,7 @@ app.get(['/api/wallet/stake-cache/status', '/vault/api/wallet/stake-cache/status
 
     const chainHeight = await getPrepareChainTip();
     const cappedLastScannedHeight = capHeightToKnownChainTop(stakeCache.lastScannedHeight, chainHeight);
+    const lagBlocks = chainHeight > 0 ? Math.max(0, chainHeight - 1 - cappedLastScannedHeight) : null;
     const hasExtractFn = wasmModule && typeof wasmModule.extract_stake_info === 'function';
     const hasExtractAllFn = wasmModule && typeof wasmModule.extract_all_stakes === 'function';
     const validAddresses = stakeCache.stakes.filter(s =>
@@ -14172,12 +14187,15 @@ app.get(['/api/wallet/stake-cache/status', '/vault/api/wallet/stake-cache/status
         registrationCsvBytes: registration.csvBuffer.length,
         registrationJsonBytes: registration.compactJsonBuffer.length,
         lastScannedHeight: cappedLastScannedHeight,
+        chainHeight,
+        lagBlocks,
         needsRebuild: invalidAddresses > 0 && hasExtractAllFn,
         message: !hasExtractAllFn
             ? 'WASM does not have extract_all_stakes - cannot scan BIN files for stakes'
             : invalidAddresses > 0
                 ? `${invalidAddresses} stakes have invalid return_addresses - rebuild recommended`
-                : 'Stake cache is complete'
+                : lagBlocks === null ? 'Chain height unavailable'
+                : lagBlocks > 0 ? `Stake index is ${lagBlocks} blocks behind` : 'Stake cache is complete'
     });
 });
 

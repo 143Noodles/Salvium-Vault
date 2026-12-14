@@ -31,6 +31,7 @@ describe('CSP chunk record span', () => {
   });
 
   it('rejects a chunk cut short or truncated', () => {
+    expect(isCspChunkComplete(readCspRecordSpan(csp([])), 0, 999)).toBe(false);
     expect(isCspChunkComplete(readCspRecordSpan(csp([1000, 1001])), 1000, 1002)).toBe(false);
     const full = csp([1000, 1001, 1002]);
     expect(isCspChunkComplete(readCspRecordSpan(full.subarray(0, full.length - 5)), 1000, 1002)).toBe(false);

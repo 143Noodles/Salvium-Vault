@@ -20,7 +20,7 @@ function loadSelection() {
     slice('function pickDaemonNode()', 'setInterval(() => { refreshNodeHealth()');
   const interceptor = slice('const NODE_DOWN_CODES', '// Build this request\'s node failover order');
   const custom = 'http://144.76.16.241:19081';
-  const seed = 'http://seed01.salvium.io:19081';
+  const seed = 'http://seed1.salvium.network:19081';
   const hosted = 'http://salvium:19081';
   const handlers: { ok?: (r: any) => any; fail?: (e: any) => any } = {};
   const axiosInstance = { interceptors: { response: { use: (ok: any, fail: any) => { handlers.ok = ok; handlers.fail = fail; } } } };

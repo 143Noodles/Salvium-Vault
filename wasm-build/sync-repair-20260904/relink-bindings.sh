@@ -1,6 +1,6 @@
 #!/bin/bash
 # Compile the patched bindings (and any core patches listed below) inside each reconstructed
-# production image and relink. Images: salvium-wasm-repair-{simd,baseline} (rebuild-images.sh).
+# production image and relink. Images: salvium-wasm-v120-{simd,baseline} (rebuild-images.sh).
 # Inputs: $PATCHED_BINDINGS_DIR/wasm_bindings.cpp (default: this tree's src/).
 set -euo pipefail
 W=${W:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
@@ -8,14 +8,14 @@ P=${PATCHED_BINDINGS_DIR:-$W/src}
 cd "$W"
 # Core patches applied on top of the image's tree. Each touches only the listed .cpp, so
 # recompiling that object (its command is in compile-commands.txt) is sufficient.
-CORE_PATCHES=${CORE_PATCHES-"carrot-input-selection-shortfall.patch:carrot_impl/input_selection.cpp"}
+CORE_PATCHES=${CORE_PATCHES-""}
 for v in simd baseline; do
   echo "=== relinking $v $(date -u +%T) ==="
   mkdir -p "output/$v"
   docker run --rm --network none \
     --mount "type=bind,src=$W,dst=/repair" \
     --mount "type=bind,src=$P,dst=/patched,readonly" \
-    -e REPAIR_VARIANT="$v" -e CORE_PATCHES="$CORE_PATCHES" --entrypoint sh "salvium-wasm-repair-$v" -c '
+    -e REPAIR_VARIANT="$v" -e CORE_PATCHES="$CORE_PATCHES" --entrypoint sh "salvium-wasm-v120-$v" -c '
       set -eu
       for entry in $CORE_PATCHES; do
         patch_file=${entry%%:*}; source_file=${entry#*:}

@@ -23,6 +23,7 @@ function reply(start: number, count: number, withIndices = true): Buffer {
   ];
   if (withIndices) {
     fields.push(Buffer.concat([name('output_indices'), Buffer.from([0x8c]), varint(count), ...heights.map((h) => obj('indices', `i${h}`))]));
+    fields.push(Buffer.concat([name('asset_type_output_indices'), Buffer.from([0x8c]), varint(count), ...heights.map((h) => obj('indices', `asset${h}`))]));
   }
   return Buffer.concat([Buffer.from([1, 0x11, 1, 1, 1, 1, 2, 1, 1]), varint(fields.length), ...fields]);
 }

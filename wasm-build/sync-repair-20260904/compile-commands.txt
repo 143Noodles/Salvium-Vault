@@ -73,3 +73,6 @@ em++ ${COMPILE_FLAGS} ${INCLUDE_FLAGS} ${DEFINE_FLAGS} -c /workspace/salvium/src
 em++ ${COMPILE_FLAGS} ${INCLUDE_FLAGS} ${DEFINE_FLAGS}        -c /workspace/salvium/contrib/epee/src/hex.cpp -o /workspace/build/hex.o
 em++ ${COMPILE_FLAGS} ${INCLUDE_FLAGS} ${DEFINE_FLAGS}        -c /workspace/salvium/contrib/epee/src/wipeable_string.cpp -o /workspace/build/wipeable_string.o
 em++ ${COMPILE_FLAGS} ${INCLUDE_FLAGS} ${DEFINE_FLAGS}        -c /workspace/salvium/contrib/epee/src/string_tools.cpp -o /workspace/build/string_tools.o
+em++ ${COMPILE_FLAGS} ${INCLUDE_FLAGS} ${DEFINE_FLAGS} -c /workspace/salvium/src/carrot_core/scan_unsafe.cpp -o /workspace/build/carrot_scan_unsafe.o
+em++ ${COMPILE_FLAGS} ${INCLUDE_FLAGS} ${DEFINE_FLAGS} -c /workspace/salvium/src/wallet/scanning_tools.cpp -o /workspace/build/scanning_tools.o
+em++ ${COMPILE_FLAGS} ${INCLUDE_FLAGS} ${DEFINE_FLAGS} -c /workspace/salvium/src/carrot_core/payment_proposal.cpp -o /workspace/build/carrot_payment_proposal.o

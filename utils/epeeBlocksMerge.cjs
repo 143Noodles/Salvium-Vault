@@ -17,7 +17,7 @@ const FIXED_SIZES = {
     [TYPE_INT16]: 2, [TYPE_UINT16]: 2,
     [TYPE_INT8]: 1, [TYPE_UINT8]: 1, [TYPE_BOOL]: 1,
 };
-const SPLICED_ARRAYS = ['blocks', 'output_indices'];
+const SPLICED_ARRAYS = ['blocks', 'output_indices', 'asset_type_output_indices'];
 
 function readVarint(buf, pos) {
     if (pos >= buf.length) throw new Error('epee varint out of range');
@@ -124,36 +124,32 @@ function readGetBlocksPage(buf) {
 }
 
 // pages[i] must start where pages[i-1] ended. Blocks past endHeight (inclusive) are dropped,
-// as are their output_indices; every other field comes from the first page.
+// as are their global and per-asset indices. Other fields come from the first page.
 function mergeGetBlocksPages(pages, firstStart, endHeight) {
     if (!Array.isArray(pages) || pages.length === 0) throw new Error('no getblocks pages');
     const parsed = pages.map(readGetBlocksPage);
-    const keep = { blocks: [], output_indices: [] };
+    const keep = Object.fromEntries(SPLICED_ARRAYS.map(name => [name, []]));
     let expectedStart = firstStart;
-    let withIndices = 0;
     parsed.forEach((page, i) => {
         if (page.startHeight !== null && page.startHeight !== expectedStart) {
             throw new Error(`getblocks page ${i} starts at ${page.startHeight}, expected ${expectedStart}`);
         }
         const take = Math.max(0, Math.min(page.blockCount, endHeight - expectedStart + 1));
-        const blocks = page.byName.get('blocks');
-        const indices = page.byName.get('output_indices');
-        const indexCount = indices && indices.elems ? indices.elems.length : 0;
-        if (indexCount > 0) {
-            if (indexCount !== page.blockCount) {
-                throw new Error(`getblocks page ${i} has ${indexCount} output_indices for ${page.blockCount} blocks`);
+        for (const name of SPLICED_ARRAYS) {
+            const items = page.byName.get(name)?.elems;
+            if (Boolean(items?.length) !== Boolean(parsed[0].byName.get(name)?.elems?.length)) {
+                throw new Error(`getblocks pages disagree on ${name}`);
             }
-            withIndices++;
-        }
-        for (let b = 0; b < take; b++) {
-            keep.blocks.push(pages[i].subarray(blocks.elems[b].start, blocks.elems[b].end));
-            if (indexCount > 0) keep.output_indices.push(pages[i].subarray(indices.elems[b].start, indices.elems[b].end));
+            if (!items?.length) continue;
+            if (items.length !== page.blockCount) {
+                throw new Error(`getblocks page ${i} has ${items.length} ${name} for ${page.blockCount} blocks`);
+            }
+            for (let b = 0; b < take; b++) {
+                keep[name].push(pages[i].subarray(items[b].start, items[b].end));
+            }
         }
         expectedStart += page.blockCount;
     });
-    if (withIndices !== 0 && withIndices !== parsed.length) {
-        throw new Error('getblocks pages disagree on output_indices');
-    }
 
     const first = pages[0];
     const out = [first.subarray(0, HEADER_SIZE), writeVarint(parsed[0].root.entries.length)];
