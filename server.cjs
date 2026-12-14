@@ -1338,6 +1338,7 @@ let stakeCache = {
     version: 3,
     lastScannedHeight: 0,
     stakes: [],
+    stakeIds: new Set(),
     returnAddressMap: new Map()
 };
 let stakeCacheRevision = 0;
@@ -1617,22 +1618,17 @@ async function loadStakeCache() {
             if (loadedVersion !== stakeCache.version) {
                 console.log(`[Stake Cache] Cache version ${loadedVersion} != ${stakeCache.version}; forcing rebuild`);
                 stakeCache.lastScannedHeight = 0;
-                stakeCache.stakes = [];
-                stakeCache.returnAddressMap.clear();
+                rebuildStakeCacheMaps([]);
                 markStakeCacheChanged();
                 return;
             }
 
             stakeCache.lastScannedHeight = loaded.lastScannedHeight || 0;
-            stakeCache.stakes = loaded.stakes || [];
-
-            stakeCache.returnAddressMap.clear();
-            for (const stake of stakeCache.stakes) {
-                stakeCache.returnAddressMap.set(stake.return_address, stake);
-            }
+            const records = loaded.stakes || [];
+            rebuildStakeCacheMaps(records);
 
             markStakeCacheChanged();
-            stakeCachePersistedRevision = stakeCacheRevision;
+            if (records.length === stakeCache.stakes.length) stakeCachePersistedRevision = stakeCacheRevision;
             console.log(`[Stake Cache] Loaded ${stakeCache.stakes.length} stakes, scanned to height ${stakeCache.lastScannedHeight}`);
         } else {
             console.log('[Stake Cache] No cache file found, will build from TXI files');
@@ -1671,19 +1667,27 @@ function getStakeCacheEntryHeight(stake) {
     return Number.isFinite(height) ? height : 0;
 }
 
-function rebuildStakeCacheMaps() {
+function addIndexedStake(stake) {
+    // A stake's identity survives a rescan. The lookup API takes a return address.
+    const id = stake.tx_hash || stake.return_address;
+    if (!id || stakeCache.stakeIds.has(id)) return false;
+    stakeCache.stakeIds.add(id);
+    stakeCache.stakes.push(stake);
+    if (stake.return_address) stakeCache.returnAddressMap.set(stake.return_address, stake);
+    return true;
+}
+
+function rebuildStakeCacheMaps(records) {
+    stakeCache.stakes = [];
+    stakeCache.stakeIds.clear();
     stakeCache.returnAddressMap.clear();
-    for (const stake of (stakeCache.stakes || [])) {
-        const key = stake.tx_hash || stake.return_address;
-        if (key) stakeCache.returnAddressMap.set(key, stake);
-    }
+    for (const stake of records) addIndexedStake(stake);
 }
 
 function rollbackStakeCacheFromHeight(fromHeight) {
     const cutoff = Math.max(0, Math.floor(Number(fromHeight || 0)));
     const before = Array.isArray(stakeCache.stakes) ? stakeCache.stakes.length : 0;
-    stakeCache.stakes = (stakeCache.stakes || []).filter((stake) => getStakeCacheEntryHeight(stake) < cutoff);
-    rebuildStakeCacheMaps();
+    rebuildStakeCacheMaps(stakeCache.stakes.filter(stake => getStakeCacheEntryHeight(stake) < cutoff));
     if (stakeCache.lastScannedHeight >= cutoff) {
         stakeCache.lastScannedHeight = Math.max(0, cutoff - 1);
     }
@@ -1803,10 +1807,7 @@ async function updateStakeCacheInner(opts) {
             }
 
             for (const stake of (stakes.stakes || [])) {
-                const key = stake.tx_hash || stake.return_address;
-                if (!stakeCache.returnAddressMap.has(key)) {
-                    stakeCache.stakes.push(stake);
-                    stakeCache.returnAddressMap.set(key, stake);
+                if (addIndexedStake(stake)) {
                     newStakes++;
                     mutated = true;
                 }
@@ -14225,8 +14226,7 @@ app.post(['/api/wallet/stake-cache/rebuild', '/vault/api/wallet/stake-cache/rebu
     stakeCacheRebuildInProgress = true;
 
     stakeCache.lastScannedHeight = 0;
-    stakeCache.stakes = [];
-    stakeCache.returnAddressMap.clear();
+    rebuildStakeCacheMaps([]);
     markStakeCacheChanged();
 
     updateStakeCache().then(() => {
