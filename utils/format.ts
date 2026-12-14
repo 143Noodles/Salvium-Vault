@@ -1,3 +1,36 @@
+const ATOMIC_UNITS = 100000000n;
+
+export function amountToAtomic(amount: string | number): string {
+  const value = typeof amount === 'number' ? amount.toString() : amount.trim();
+  if (!/^\d+(\.\d{1,8})?$/.test(value)) {
+    throw new Error('Invalid amount');
+  }
+
+  const [whole, fraction = ''] = value.split('.');
+  const atomic = BigInt(whole) * ATOMIC_UNITS + BigInt(fraction.padEnd(8, '0'));
+  if (atomic <= 0n) {
+    throw new Error('Amount must be greater than zero');
+  }
+
+  return atomic.toString();
+}
+
+export function atomicToAmount(atomicAmount: string | bigint): string {
+  const atomic = typeof atomicAmount === 'bigint' ? atomicAmount : BigInt(atomicAmount);
+  if (atomic < 0n) {
+    throw new Error('Atomic amount cannot be negative');
+  }
+
+  const whole = atomic / ATOMIC_UNITS;
+  const fraction = atomic % ATOMIC_UNITS;
+  if (fraction === 0n) {
+    return whole.toString();
+  }
+
+  const fractionText = fraction.toString().padStart(8, '0').replace(/0+$/, '');
+  return `${whole}.${fractionText}`;
+}
+
 export function formatSAL(amount: number | string, showFullPrecision: boolean = false): string {
   let num = typeof amount === 'string' ? parseFloat(amount) : amount;
 

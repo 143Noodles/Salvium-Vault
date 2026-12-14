@@ -28,12 +28,12 @@ const REQUIRED_TASK_TELEMETRY = [
   'asset.detail_load',
   'asset.create_ui_submit',
   'asset.metadata_fetch',
-  'salpay.send',
-  'salpay.callback',
-  'salpay.invoice_create',
-  'salpay.invoice_poll',
-  'salpay.invoice_return',
-  'salpay.invoice_delete',
+  'salpay.invoice_export',
+  'receive.qr_render',
+  'transaction.copy_hash',
+  'qr.camera_stop',
+  'asset.copy_value',
+  'staking.stats_fetch',
   'receive.create_subaddress',
   'receive.copy_address',
   'qr.camera_permission',
@@ -54,12 +54,12 @@ describe('privacy-preserving task telemetry coverage checklist', () => {
     expect(REQUIRED_TASK_TELEMETRY.length).toBeGreaterThanOrEqual(40);
   });
 
-  it('includes representative wallet, scan, send, assets, SalPay, UI, and server paths', () => {
+  it('includes representative wallet, scan, send, assets, invoice export, UI, and server paths', () => {
     expect(REQUIRED_TASK_TELEMETRY).toContain('wallet.create');
     expect(REQUIRED_TASK_TELEMETRY).toContain('scan.journal');
     expect(REQUIRED_TASK_TELEMETRY).toContain('staking.transaction');
     expect(REQUIRED_TASK_TELEMETRY).toContain('asset.metadata_fetch');
-    expect(REQUIRED_TASK_TELEMETRY).toContain('salpay.callback');
+    expect(REQUIRED_TASK_TELEMETRY).toContain('salpay.invoice_export');
     expect(REQUIRED_TASK_TELEMETRY).toContain('qr.camera_start');
     expect(REQUIRED_TASK_TELEMETRY).toContain('service_worker.register');
     expect(REQUIRED_TASK_TELEMETRY).toContain('server.route');

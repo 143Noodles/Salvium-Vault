@@ -159,10 +159,9 @@ CANDIDATE_ENV_FILE="$(mktemp /tmp/salvium-vault-env.XXXXXX)"
 chmod 600 "$CANDIDATE_ENV_FILE"
 if docker inspect salvium-vault >/dev/null 2>&1; then
   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' salvium-vault \
-    | sed '/^PATH=/d; /^NODE_VERSION=/d; /^YARN_VERSION=/d' > "$CANDIDATE_ENV_FILE"
+    | sed '/^PATH=/d; /^NODE_VERSION=/d; /^YARN_VERSION=/d; /^SALPAY_/d' > "$CANDIDATE_ENV_FILE"
 else
   printf '%s\n' \
-    'SALPAY_AGENT_URL=http://salvium-salpay-agent:3021' \
     'SALVIUM_ALLOW_SEED_FALLBACK=1' \
     'SALVIUM_TXI_BUNDLE_AUTOBUILD=1' > "$CANDIDATE_ENV_FILE"
 fi

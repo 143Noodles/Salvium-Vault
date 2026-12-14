@@ -1,16 +1,14 @@
-import React, { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { useTranslation } from 'react-i18next';
 import { isMobile, isBrowser, isTablet, isIPad13 } from 'react-device-detect';
 
 const isTabletDevice = isTablet || isIPad13;
 const isMobileOrTablet = isMobile || isTabletDevice;
-import { Card, Button, Input, Overlay, Badge, TruncatedAddress } from './UIComponents';
-import { Send, User, AlertCircle, CheckCircle2, Check, UserPlus, Search, X, Edit2, Trash2, BookOpen, Camera, BrushCleaning, Loader2, AlertTriangle, ChevronDown, Copy, QrCode, ExternalLink } from './Icons';
+import { Card, Button, Input, Overlay, TruncatedAddress } from './UIComponents';
+import { Send, User, AlertCircle, CheckCircle2, Check, UserPlus, Search, X, Edit2, Trash2, BookOpen, Camera, BrushCleaning, Loader2, AlertTriangle, ChevronDown, Copy } from './Icons';
 import { useWallet } from '../services/WalletContext';
 import { walletService } from '../services/WalletService';
-import { formatSAL } from '../utils/format';
-import { parseSalPayInput, salPayAmountToAtomic, salPayRequestToSendParams, SalPayRequest } from '../utils/salpay';
-import { sendSalPayRequest, SalPayCallbackResult } from '../services/SalPayService';
+import { formatSAL, amountToAtomic } from '../utils/format';
 import TransactionOverlay from './TransactionOverlay';
 import { reportClientEvent, reportTaskEvent, startTaskTelemetry } from '../utils/clientTelemetry';
 
@@ -26,17 +24,13 @@ interface SendPageProps {
   enableAssetSend?: boolean;
 }
 
-function getSalPayUrlHost(url?: string): string | undefined {
-  if (!url) return undefined;
-  try {
-    return new URL(url).host;
-  } catch {
-    return undefined;
-  }
-}
-
-function normalizeWalletAddress(address?: string): string {
-  return (address || '').trim();
+// Accept plain address QR codes. Never silently convert an old invoice into
+// a transfer without its original payment conditions.
+function addressFromInput(input: string): string | null {
+  const value = input.trim();
+  if (!/^salvium:/i.test(value)) return input;
+  const address = value.replace(/^salvium:(?:\/\/)?/i, '');
+  return /^[a-zA-Z0-9]+$/.test(address) ? address : null;
 }
 
 function getSendAssetShape(assetType?: string): string {
@@ -49,52 +43,6 @@ function getSendAssetShape(assetType?: string): string {
   if (/^[A-Z0-9]{4}$/.test(trimmed)) return "ticker_upper_4";
   if (/^[a-z0-9]{4}$/.test(trimmed)) return "ticker_lower_4";
   return "other";
-}
-
-function isKnownWalletAddress(address: string, ownAddresses: Array<string | undefined>): boolean {
-  const normalized = normalizeWalletAddress(address);
-  if (!normalized) return false;
-  return ownAddresses.some((candidate) => normalizeWalletAddress(candidate) === normalized);
-}
-
-function describeSalPayCallback(result: SalPayCallbackResult | null): {
-  label: string;
-  detail?: string;
-  variant: 'success' | 'warning' | 'neutral';
-} {
-  if (!result) {
-    return { label: 'Callback pending', variant: 'neutral' };
-  }
-
-  if (!result.attempted) {
-    return { label: 'No merchant callback', variant: 'neutral' };
-  }
-
-  const verifierStatus = typeof result.status === 'string'
-    ? result.status
-    : result.order?.status;
-
-  if (result.ok) {
-    return verifierStatus
-      ? { label: `Merchant verifier ${verifierStatus}`, variant: 'success' }
-      : { label: 'Merchant callback delivered', variant: 'success' };
-  }
-
-  const detail = result.error || result.order?.error || result.code || (
-    typeof result.status === 'number'
-      ? `HTTP ${result.status}`
-      : verifierStatus
-  );
-
-  if (verifierStatus || result.code || result.order) {
-    return {
-      label: verifierStatus === 'pending' ? 'Merchant verifier pending' : 'Merchant verifier rejected',
-      detail,
-      variant: 'warning',
-    };
-  }
-
-  return { label: 'Merchant callback failed', detail, variant: 'warning' };
 }
 
 const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = false }) => {
@@ -110,11 +58,6 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
   const [txHash, setTxHash] = useState('');
   const [selectedAssetType, setSelectedAssetType] = useState('SAL1');
   const [assetOptions, setAssetOptions] = useState<string[]>(['SAL1']);
-  const [salPayRequest, setSalPayRequest] = useState<SalPayRequest | null>(null);
-  const [salPayCallbackResult, setSalPayCallbackResult] = useState<SalPayCallbackResult | null>(null);
-  const [salPayReturnUrl, setSalPayReturnUrl] = useState<string | undefined>(undefined);
-  const [salPayAutoReturnEnabled, setSalPayAutoReturnEnabled] = useState(true);
-
   const [validationState, setValidationState] = useState<{ type: 'error' | 'warning' | null, message: string } | null>(null);
   const [actualSendAmount, setActualSendAmount] = useState<number | null>(null);
 
@@ -159,21 +102,25 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
   };
 
   useEffect(() => {
+    let cancelled = false;
     const checkAddress = async () => {
       if (!address || address.trim() === '') {
         setIsAddressValid(false);
         return;
       }
       const valid = await wallet.validateAddress(address.trim());
-      setIsAddressValid(valid);
+      if (!cancelled) setIsAddressValid(valid);
     };
     const timer = setTimeout(checkAddress, 300);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [address, wallet]);
 
   useEffect(() => {
     if (initialParams) {
-      if (initialParams.address) setAddress(initialParams.address);
+      if (initialParams.address) handleAddressChange(initialParams.address);
       if (initialParams.amount) setAmount(initialParams.amount);
       if (initialParams.paymentId) setPaymentId(initialParams.paymentId);
       if (initialParams.assetType) setSelectedAssetType(initialParams.assetType);
@@ -216,8 +163,7 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
     };
   }, [enableAssetSend, initialParams]);
 
-  const isSalPayPayment = !!salPayRequest;
-  const showAssetSelector = enableAssetSend || isSalPayPayment;
+  const showAssetSelector = enableAssetSend;
   const normalizedSelectedAssetType = selectedAssetType.trim().toUpperCase();
   const sal1Balance = walletService.getExactAssetBalance('SAL1');
   const selectedAssetBalance = showAssetSelector
@@ -235,38 +181,6 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
   const visibleAssetOptions = assetOptions.includes(selectedAssetType)
     ? assetOptions
     : [selectedAssetType, ...assetOptions];
-  const salPaySendPreview = useMemo(() => {
-    if (!salPayRequest?.amount || !salPayRequest.amountAtomic) return null;
-    try {
-      return salPayRequestToSendParams(salPayRequest);
-    } catch {
-      return null;
-    }
-  }, [salPayRequest]);
-  const salPayCallbackHost = salPaySendPreview?.callbackHost || getSalPayUrlHost(salPayRequest?.callbackUrl);
-  const salPayReturnHost = salPaySendPreview?.returnHost || getSalPayUrlHost(salPayRequest?.returnUrl);
-  const salPayCallbackStatus = describeSalPayCallback(salPayCallbackResult);
-  const salPayOwnAddressBlocked = useMemo(() => {
-    if (!salPayRequest) return false;
-    const knownSubaddresses = Array.isArray(wallet.subaddresses)
-      ? wallet.subaddresses.map((subaddress: any) => subaddress?.address)
-      : [];
-    return isKnownWalletAddress(salPayRequest.address, [wallet.address, ...knownSubaddresses]);
-  }, [salPayRequest, wallet.address, wallet.subaddresses]);
-  const salPayExactAmountBlocked = isSalPayPayment && validationState?.type === 'warning';
-  const salPayBlockedReason = salPayOwnAddressBlocked
-    ? 'This SalPay request belongs to this wallet. Use a different wallet to test the payer flow.'
-    : salPayExactAmountBlocked
-      ? 'SalPay requires the exact requested amount.'
-      : null;
-
-  useEffect(() => {
-    if (!sentSuccess || !salPayReturnUrl || !salPayAutoReturnEnabled) return;
-    const timer = window.setTimeout(() => {
-      window.location.assign(salPayReturnUrl);
-    }, 2500);
-    return () => window.clearTimeout(timer);
-  }, [sentSuccess, salPayReturnUrl, salPayAutoReturnEnabled]);
 
   useEffect(() => {
     const validate = async () => {
@@ -317,77 +231,25 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
     return () => clearTimeout(timer);
   }, [amount, address, availableUnlocked]);
 
-  const clearSalPayRequest = () => {
-    setSalPayRequest(null);
-    setSalPayCallbackResult(null);
-    setSalPayReturnUrl(undefined);
-    setSalPayAutoReturnEnabled(true);
-  };
-
-  const removeSalPayCallback = () => {
-    setSalPayRequest(prev => prev ? { ...prev, callbackUrl: undefined } : prev);
-  };
-
-  const removeSalPayReturnUrl = () => {
-    setSalPayRequest(prev => prev ? { ...prev, returnUrl: undefined } : prev);
-  };
-
-  const applySalPayInput = (input: string, target: 'send' | 'contact' = 'send'): boolean => {
-    const trimmed = input.trim();
-    if (!trimmed.toLowerCase().startsWith('salvium:')) {
-      return false;
-    }
-
-    try {
-      const parsed = parseSalPayInput(trimmed);
-      if (parsed.kind !== 'salpay') {
-        return false;
-      }
-
-      if (target === 'contact') {
-        setContactAddress(parsed.request.address);
-        return true;
-      }
-
-      setSalPayRequest(parsed.request);
-      setSalPayCallbackResult(null);
-      setSalPayReturnUrl(undefined);
-      setSalPayAutoReturnEnabled(true);
-      setAddress(parsed.request.address);
-      if (parsed.request.amount) setAmount(parsed.request.amount);
-      setSelectedAssetType(parsed.request.asset);
-      setPaymentId('');
-      setShowPaymentId(false);
-      setError(null);
-      return true;
-    } catch (error: any) {
-      setError(error?.message || 'Invalid SalPay request');
-      return true;
-    }
-  };
-
   const handleAddressChange = (value: string) => {
-    if (applySalPayInput(value, 'send')) {
-      return;
-    }
-    setAddress(value);
-    if (salPayRequest) clearSalPayRequest();
+    const next = addressFromInput(value);
+    setAddress(next ?? '');
+    if (next !== address) setIsAddressValid(false);
+    setError(next === null ? 'Payment requests are no longer supported. Enter a wallet address.' : null);
   };
 
   const handleScan = (data: string) => {
     if (scannerTarget === 'send') {
-      if (!applySalPayInput(data, 'send')) {
-        handleAddressChange(data);
-      }
-    } else if (!applySalPayInput(data, 'contact')) {
-      setContactAddress(data);
+      handleAddressChange(data);
+    } else {
+      setContactAddress(addressFromInput(data) ?? '');
     }
   };
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (validationState?.type === 'error') {
+    if (!isAddressValid || !isValidAmount(amount) || validationState?.type === 'error') {
       return;
     }
 
@@ -396,19 +258,9 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
       return;
     }
 
-    if (salPayOwnAddressBlocked) {
-      setError('This SalPay request belongs to this wallet. Use a different wallet to test the payer flow.');
-      return;
-    }
-
-    if (salPayExactAmountBlocked) {
-      setError('SalPay payments must send the exact requested amount. Add funds for the fee or clear the request.');
-      return;
-    }
-
     reportTaskEvent('started', 'send.confirm', 'open', 'SendPage', {
       tokenShape: getSendAssetShape(enableAssetSend ? selectedAssetType : 'SAL1'),
-      sendKind: salPayRequest ? 'salpay' : 'standard',
+      sendKind: 'standard',
       hasPaymentId: Boolean(paymentId),
       sweepAll: validationState?.type === 'warning',
     });
@@ -416,7 +268,7 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
       level: 'info',
       context: {
         tokenShape: getSendAssetShape(enableAssetSend ? selectedAssetType : 'SAL1'),
-        sendKind: salPayRequest ? 'salpay' : 'standard',
+        sendKind: 'standard',
         hasPaymentId: Boolean(paymentId),
         sweepAll: validationState?.type === 'warning',
         // 'error' already returned above, so validation has passed here
@@ -430,7 +282,7 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
     // Re-entrancy guard: a double-tap could otherwise broadcast the transaction twice.
     if (isSending) return;
     const tokenShape = getSendAssetShape(enableAssetSend ? selectedAssetType : 'SAL1');
-    const sendKind = salPayRequest ? 'salpay' : 'standard';
+    const sendKind = 'standard';
     const task = startTaskTelemetry('send.transaction', 'SendPage', {
       tokenShape,
       sendKind,
@@ -473,40 +325,7 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
         sweepAll,
         hasPaymentId: Boolean(paymentId),
       });
-      if (salPayRequest) {
-        const request: SalPayRequest = {
-          ...salPayRequest,
-          address: address.trim(),
-          amount: amount.trim(),
-          amountAtomic: salPayAmountToAtomic(amount.trim()),
-          asset: selectedAssetType,
-        };
-
-        const result = await sendSalPayRequest(request, {
-          sender: {
-            sendTransactionWithDetails: (sendRequest) => wallet.sendTransactionWithDetails(
-              sendRequest.address,
-              sendRequest.amount,
-              sendRequest.paymentId,
-              sendRequest.sweepAll,
-              sendRequest.assetType,
-              sendRequest.requireTxKey
-            ),
-            sendTransactionWithDetailsAtomic: (sendRequest) => wallet.sendTransactionWithDetailsAtomic(
-              sendRequest.address,
-              sendRequest.amountAtomic,
-              sendRequest.paymentId,
-              sendRequest.sweepAll,
-              sendRequest.assetType,
-              sendRequest.requireTxKey
-            ),
-          },
-        });
-        setTxHash(result.transaction.txHash);
-        setSalPayCallbackResult(result.callback);
-        setSalPayReturnUrl(result.returnUrl);
-        wallet.refreshData();
-      } else if (sweepAll) {
+      if (sweepAll) {
         const hash = await wallet.sendTransaction(
           address,
           amountToSend,
@@ -517,7 +336,7 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
         setTxHash(hash);
       } else {
         // Exact amount: atomic BigInt conversion avoids parseFloat rounding on large amounts.
-        const amountAtomic = salPayAmountToAtomic(amount.trim());
+        const amountAtomic = amountToAtomic(amount.trim());
         const details = await wallet.sendTransactionWithDetailsAtomic(
           address,
           amountAtomic,
@@ -570,7 +389,6 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
     setSentSuccess(false);
     setTxHash('');
     setError(null);
-    clearSalPayRequest();
   };
 
   const closeSweepModal = () => {
@@ -834,86 +652,6 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
                 </div>
               </div>
 
-              {salPayRequest && (
-                <div className={`rounded-xl border border-accent-primary/20 bg-accent-primary/10 ${isMobileOrTablet ? 'p-2.5 space-y-2' : 'p-4 space-y-3'}`}>
-                  <div className={`flex ${isMobileOrTablet ? 'flex-row items-center justify-between gap-2' : 'flex-col sm:flex-row sm:items-start sm:justify-between gap-3'}`}>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 mb-1">
-                        <QrCode className="w-4 h-4 text-accent-primary" />
-                        <Badge variant="accent">SalPay</Badge>
-                      </div>
-                      <p className={`${isMobileOrTablet ? 'text-xs truncate' : 'text-sm'} text-white font-medium`}>
-                        {salPayRequest.amount
-                          ? `${salPayRequest.amount} ${selectedAssetType}`
-                          : `Open amount ${selectedAssetType} request`}
-                      </p>
-                      {!isMobileOrTablet && (
-                        <p className="text-xs text-text-muted mt-1">
-                          {salPayRequest.callbackUrl
-                            ? 'This request will share a transaction proof after broadcast.'
-                            : 'This request will send through the SalPay proof-ready path.'}
-                        </p>
-                      )}
-                    </div>
-                    <Button type="button" variant="ghost" size="sm" onClick={clearSalPayRequest} className={isMobileOrTablet ? 'self-center px-2' : 'self-start'}>
-                      <X className={isMobileOrTablet ? 'w-4 h-4' : 'mr-1.5 w-3.5 h-3.5'} />
-                      {!isMobileOrTablet && 'Clear'}
-                    </Button>
-                  </div>
-
-                  {(salPayRequest.order || salPayRequest.description) && !isMobileOrTablet && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {salPayRequest.order && (
-                        <div className="min-w-0">
-                          <p className="text-[10px] text-text-muted uppercase tracking-widest mb-1">Order</p>
-                          <p className="text-xs text-white truncate">{salPayRequest.order}</p>
-                        </div>
-                      )}
-                      {salPayRequest.description && (
-                        <div className="min-w-0">
-                          <p className="text-[10px] text-text-muted uppercase tracking-widest mb-1">Description</p>
-                          <p className="text-xs text-white truncate">{salPayRequest.description}</p>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className={isMobileOrTablet ? 'hidden' : 'flex flex-wrap gap-2'}>
-                    {salPayRequest.amountAtomic && <Badge variant="neutral">{salPayRequest.amountAtomic} atomic</Badge>}
-                    {salPayCallbackHost && <Badge variant="neutral">Callback: {salPayCallbackHost}</Badge>}
-                    {salPayReturnHost && <Badge variant="neutral">Return: {salPayReturnHost}</Badge>}
-                    {Object.keys(salPayRequest.unknownParams).length > 0 && (
-                      <Badge variant="warning">{Object.keys(salPayRequest.unknownParams).length} extra field{Object.keys(salPayRequest.unknownParams).length === 1 ? '' : 's'}</Badge>
-                    )}
-                  </div>
-
-                  {(salPayCallbackHost || salPayReturnHost) && !isMobileOrTablet && (
-                    <div className="flex flex-wrap gap-2 border-t border-white/10 pt-3">
-                      {salPayCallbackHost && (
-                        <button
-                          type="button"
-                          onClick={removeSalPayCallback}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/20 px-3 py-1.5 text-xs text-text-secondary hover:text-white hover:border-white/20 transition-colors"
-                        >
-                          <X className="w-3 h-3" />
-                          Remove callback
-                        </button>
-                      )}
-                      {salPayReturnHost && (
-                        <button
-                          type="button"
-                          onClick={removeSalPayReturnUrl}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-black/20 px-3 py-1.5 text-xs text-text-secondary hover:text-white hover:border-white/20 transition-colors"
-                        >
-                          <X className="w-3 h-3" />
-                          Remove return
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-
               {showAssetSelector && (
                 <div className={isMobileOrTablet ? 'space-y-[var(--send-field-gap)]' : 'space-y-2'}>
                   <label className={`${isMobileOrTablet ? 'text-xs' : 'text-sm'} font-medium text-text-secondary`}>{t('assets.assetType', 'Asset Type')}</label>
@@ -921,7 +659,6 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
                     <select
                       value={selectedAssetType}
                       onChange={(e) => setSelectedAssetType(e.target.value)}
-                      disabled={!!salPayRequest}
                       className={`w-full bg-black/20 border border-white/10 rounded-xl text-sm text-white focus:outline-none focus:border-accent-primary/50 transition-colors appearance-none ${isMobileOrTablet ? 'h-10 px-3 py-2' : 'px-4 py-3'}`}
                     >
                       {visibleAssetOptions.map((asset) => (
@@ -948,21 +685,18 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
                     placeholder="0.00"
                     value={amount}
                     onChange={(e) => setAmount(e.target.value)}
-                    disabled={!!salPayRequest?.amount}
                     className={`font-mono ${isMobileOrTablet ? '!h-10 !py-2 !px-3 !text-base' : 'text-lg'}`}
                     step="any"
                     min="0"
                   />
                   <div className="absolute right-4 top-1/2 -translate-y-1/2 flex items-center gap-2">
-                    {!salPayRequest?.amount && (
-                      <button
-                        type="button"
-                        onClick={() => setAmount(availableUnlocked.toString())}
-                        className="text-xs text-accent-primary hover:text-white font-semibold transition-colors uppercase"
-                      >
-                        {t('common.max')}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => setAmount(availableUnlocked.toString())}
+                      className="text-xs text-accent-primary hover:text-white font-semibold transition-colors uppercase"
+                    >
+                      {t('common.max')}
+                    </button>
                     <span className="text-text-muted font-bold text-sm pl-2 border-l border-white/10">{displayAssetLabel}</span>
                   </div>
                 </div>
@@ -973,38 +707,30 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
                     {validationState.message}
                   </div>
                 )}
-                {salPayBlockedReason && (
-                  <div className="text-xs mt-1 text-yellow-400 flex items-center gap-1">
-                    <AlertCircle className="w-3 h-3" />
-                    {salPayBlockedReason}
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowPaymentId(!showPaymentId)}
+                  className="flex items-center gap-2 text-sm text-text-secondary hover:text-text-primary transition-colors"
+                >
+                  <ChevronDown
+                    className={`w-4 h-4 transition-transform duration-200 ${showPaymentId ? 'rotate-180' : ''}`}
+                  />
+                  {t('send.paymentId')}
+                </button>
+                {showPaymentId && (
+                  <div className="mt-2 animate-fade-in">
+                    <Input
+                      placeholder={t('send.enterPaymentId')}
+                      value={paymentId}
+                      onChange={(e) => setPaymentId(e.target.value)}
+                      className="font-mono"
+                    />
                   </div>
                 )}
               </div>
-
-              {!salPayRequest && (
-                <div>
-                  <button
-                    type="button"
-                    onClick={() => setShowPaymentId(!showPaymentId)}
-                    className="flex items-center gap-2 text-sm text-text-secondary hover:text-text-primary transition-colors"
-                  >
-                    <ChevronDown
-                      className={`w-4 h-4 transition-transform duration-200 ${showPaymentId ? 'rotate-180' : ''}`}
-                    />
-                    {t('send.paymentId')}
-                  </button>
-                  {showPaymentId && (
-                    <div className="mt-2 animate-fade-in">
-                      <Input
-                        placeholder={t('send.enterPaymentId')}
-                        value={paymentId}
-                        onChange={(e) => setPaymentId(e.target.value)}
-                        className="font-mono"
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
 
               {error && (
                 <div className="p-4 bg-red-500/10 border border-red-500/20 rounded-xl flex items-center gap-3 text-red-100">
@@ -1016,11 +742,11 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
               <div className={isMobileOrTablet ? 'pt-1 space-y-[var(--send-field-gap)]' : 'pt-4 space-y-3'}>
                 <Button
                   onClick={handleSend}
-                  disabled={!isAddressValid || !isValidAmount(amount) || validationState?.type === 'error' || !!salPayBlockedReason || isSending}
+                  disabled={!isAddressValid || !isValidAmount(amount) || validationState?.type === 'error' || isSending}
                   className={`w-full font-bold shadow-xl shadow-accent-primary/10 hover:shadow-accent-primary/20 ${isMobileOrTablet ? '!py-2.5 !text-sm' : 'py-4 text-lg'}`}
                 >
                   {isSending ? <Loader2 className="mr-2 w-5 h-5 animate-spin" /> : <Send className="mr-2 w-5 h-5" />}
-                  {isSending ? t('send.creatingTransaction') : salPayRequest ? 'Send SalPay' : t('send.sendAssets')}
+                  {isSending ? t('send.creatingTransaction') : t('send.sendAssets')}
                 </Button>
                 <Button
                   variant="secondary"
@@ -1067,50 +793,6 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
                       {txHashCopied ? <Check size={16} className="text-accent-success" /> : <Copy size={16} />}
                     </button>
                   </div>
-                </div>
-              )}
-
-              {salPayRequest && (
-                <div className="w-full bg-black/20 p-4 rounded-xl border border-white/10 mb-6 max-w-md text-left space-y-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <QrCode className="w-4 h-4 text-accent-primary shrink-0" />
-                      <span className="text-sm font-semibold text-white truncate">SalPay proof</span>
-                    </div>
-                    <Badge variant={salPayCallbackStatus.variant}>{salPayCallbackStatus.label}</Badge>
-                  </div>
-                  {salPayCallbackStatus.detail && (
-                    <p className="text-xs text-accent-warning break-words">{salPayCallbackStatus.detail}</p>
-                  )}
-                  {salPayReturnUrl && (
-                    <div className="space-y-2">
-                      <p className="text-xs text-text-muted">
-                        {salPayAutoReturnEnabled
-                          ? 'Returning to merchant automatically...'
-                          : 'Automatic return paused.'}
-                      </p>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <Button
-                          type="button"
-                          className="w-full"
-                          onClick={() => { window.location.assign(salPayReturnUrl); }}
-                        >
-                          <ExternalLink className="mr-2 w-4 h-4" />
-                          Return Now
-                        </Button>
-                        {salPayAutoReturnEnabled && (
-                          <Button
-                            type="button"
-                            variant="secondary"
-                            className="w-full"
-                            onClick={() => setSalPayAutoReturnEnabled(false)}
-                          >
-                            Stay in Vault
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  )}
                 </div>
               )}
 
@@ -1262,23 +944,6 @@ const SendPage: React.FC<SendPageProps> = ({ initialParams, enableAssetSend = fa
                 <p className="text-xs text-text-muted uppercase tracking-wider mb-1">{t('send.recipient')}</p>
                 <TruncatedAddress address={address} className="font-mono text-white text-sm" />
               </div>
-
-              {salPayRequest && (
-                <div className={`${isMobileOrTablet ? 'p-3 space-y-2' : 'p-4 space-y-3'} bg-accent-primary/10 rounded-xl border border-accent-primary/20`}>
-                  <div className="flex items-center gap-2">
-                    <QrCode className="w-4 h-4 text-accent-primary" />
-                    <Badge variant="accent">SalPay</Badge>
-                  </div>
-                  {(salPayRequest.order || salPayRequest.description || salPayCallbackHost || salPayReturnHost) && (
-                    <div className="space-y-1 text-xs text-text-muted">
-                      {salPayRequest.order && <p>Order: <span className="text-white">{salPayRequest.order}</span></p>}
-                      {salPayRequest.description && <p>Description: <span className="text-white">{salPayRequest.description}</span></p>}
-                      {salPayCallbackHost && <p>Callback: <span className="text-white">{salPayCallbackHost}</span></p>}
-                      {salPayReturnHost && <p>Return: <span className="text-white">{salPayReturnHost}</span></p>}
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
 
             <div className={`bg-accent-warning/10 border border-accent-warning/20 rounded-xl ${isMobileOrTablet ? 'p-3' : 'p-4 mb-6'}`}>

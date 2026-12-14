@@ -1,10 +1,23 @@
-import { atomicToSalPayAmount, buildSalPayUri, normalizeSalPayAsset, salPayAmountToAtomic } from './salpay';
+import { amountToAtomic, atomicToAmount } from './format';
+
+function normalizeSalPayAsset(asset?: string | null): string {
+  const trimmed = (asset || 'SAL1').trim();
+  if (!trimmed) {
+    return 'SAL1';
+  }
+
+  const upper = trimmed.toUpperCase();
+  if (upper === 'SAL') return 'SAL';
+  if (/^SAL[1-9]$/.test(upper)) return upper;
+  if (/^sal[A-Z0-9]{4}$/.test(trimmed)) return trimmed;
+
+  throw new Error('Invalid SalPay asset');
+}
 
 export type SalPayInvoiceStatus = 'pending' | 'paid' | 'expired' | 'archived';
 
 export interface SalPayInvoice {
   id: string;
-  watchToken?: string;
   status: SalPayInvoiceStatus;
   address: string;
   amount: string;
@@ -12,9 +25,6 @@ export interface SalPayInvoice {
   asset: string;
   order?: string;
   description?: string;
-  uri?: string;
-  callbackUrl?: string;
-  returnUrl?: string;
   txid?: string;
   receivedAtomic?: string;
   confirmations?: number;
@@ -24,18 +34,14 @@ export interface SalPayInvoice {
   updatedAt: string;
   expiresAt?: string;
   paidAt?: string;
-  fingerprint?: string;
 }
 
 interface StorageLike {
   getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
 }
 
 interface StorageOptions {
   storage?: StorageLike | null;
-  now?: Date;
 }
 
 const STORAGE_PREFIX = 'salvium.salpay.invoices.v1';
@@ -61,64 +67,9 @@ export function loadSalPayInvoices(ownerAddress: string, options: StorageOptions
       .sort(sortInvoices)
       .slice(0, MAX_INVOICE_COUNT);
 
-    const repairedRaw = JSON.stringify({ version: 1, invoices: normalized });
-    if (raw !== repairedRaw) {
-      try {
-        storage.setItem(getSalPayInvoiceStorageKey(ownerAddress), repairedRaw);
-      } catch (_) {
-      }
-    }
-
     return normalized;
   } catch (_) {
     return [];
-  }
-}
-
-export function saveSalPayInvoices(ownerAddress: string, invoices: SalPayInvoice[], options: StorageOptions = {}): SalPayInvoice[] {
-  const storage = getStorage(options.storage);
-  const normalized = invoices
-    .map(normalizeInvoice)
-    .filter((invoice): invoice is SalPayInvoice => Boolean(invoice))
-    .sort(sortInvoices)
-    .slice(0, MAX_INVOICE_COUNT);
-
-  if (storage) {
-    try {
-      storage.setItem(getSalPayInvoiceStorageKey(ownerAddress), JSON.stringify({ version: 1, invoices: normalized }));
-    } catch (_) {
-    }
-  }
-
-  return normalized;
-}
-
-export function upsertSalPayInvoice(ownerAddress: string, invoice: Partial<SalPayInvoice> & Pick<SalPayInvoice, 'id'>, options: StorageOptions = {}): SalPayInvoice[] {
-  const existing = loadSalPayInvoices(ownerAddress, options);
-  const now = (options.now || new Date()).toISOString();
-  const previous = existing.find((entry) => entry.id === invoice.id);
-  const next = normalizeInvoice({
-    ...previous,
-    ...invoice,
-    createdAt: invoice.createdAt || previous?.createdAt || now,
-    updatedAt: invoice.updatedAt || now,
-  });
-
-  if (!next) return existing;
-
-  const merged = [next, ...existing.filter((entry) => entry.id !== next.id)];
-  return saveSalPayInvoices(ownerAddress, merged, options);
-}
-
-export function removeSalPayInvoice(ownerAddress: string, invoiceId: string, options: StorageOptions = {}): SalPayInvoice[] {
-  const remaining = loadSalPayInvoices(ownerAddress, options).filter((invoice) => invoice.id !== invoiceId);
-  return saveSalPayInvoices(ownerAddress, remaining, options);
-}
-
-export function clearSalPayInvoices(ownerAddress: string, options: StorageOptions = {}): void {
-  const storage = getStorage(options.storage);
-  if (storage) {
-    storage.removeItem(getSalPayInvoiceStorageKey(ownerAddress));
   }
 }
 
@@ -140,9 +91,6 @@ export function exportSalPayInvoicesCsv(invoices: SalPayInvoice[]): string {
     'updated_at',
     'paid_at',
     'expires_at',
-    'callback_url',
-    'return_url',
-    'uri',
   ];
 
   const rows = invoices.map((invoice) => [
@@ -162,31 +110,11 @@ export function exportSalPayInvoicesCsv(invoices: SalPayInvoice[]): string {
     invoice.updatedAt,
     invoice.paidAt || '',
     invoice.expiresAt || '',
-    invoice.callbackUrl || '',
-    invoice.returnUrl || '',
-    invoice.uri || '',
   ]);
 
   return [headers, ...rows]
     .map((row) => row.map(csvCell).join(','))
     .join('\r\n');
-}
-
-export function serializeSalPayInvoiceTx(invoice: SalPayInvoice): string {
-  return JSON.stringify(removeUndefined({
-    invoice_id: invoice.id,
-    status: invoice.status,
-    txid: invoice.txid,
-    address: invoice.address,
-    amount_atomic: invoice.receivedAtomic || invoice.amountAtomic,
-    expected_amount_atomic: invoice.amountAtomic,
-    asset: invoice.asset,
-    order: invoice.order,
-    description: invoice.description,
-    confirmations: invoice.confirmations,
-    in_pool: invoice.inPool,
-    paid_at: invoice.paidAt,
-  }), null, 2);
 }
 
 function normalizeInvoice(value: unknown): SalPayInvoice | null {
@@ -200,7 +128,7 @@ function normalizeInvoice(value: unknown): SalPayInvoice | null {
   let amountAtomic = normalizeAtomic(candidate.amountAtomic ?? candidate.amount_atomic, { allowZero: false });
   if (!amountAtomic) {
     try {
-      amountAtomic = salPayAmountToAtomic(String(candidate.amount || '').trim());
+      amountAtomic = amountToAtomic(String(candidate.amount || '').trim());
     } catch (_) {
       return null;
     }
@@ -216,24 +144,12 @@ function normalizeInvoice(value: unknown): SalPayInvoice | null {
   const createdAt = normalizeIso(candidate.createdAt ?? candidate.created_at) || new Date(0).toISOString();
   const updatedAt = normalizeIso(candidate.updatedAt ?? candidate.updated_at) || createdAt;
   const status = normalizeStatus(candidate.status);
-  const amount = atomicToSalPayAmount(amountAtomic);
+  const amount = atomicToAmount(amountAtomic);
   const order = normalizeText(candidate.order, 512);
   const description = normalizeText(candidate.description, 512);
-  const callbackUrl = normalizeText(candidate.callbackUrl ?? candidate.callback_url, 2048);
-  const returnUrl = normalizeText(candidate.returnUrl ?? candidate.return_url, 2048);
-  let uri = normalizeText(candidate.uri, 4096);
-
-  if (uri && rawAddress !== address) {
-    try {
-      uri = buildSalPayUri({ address, amount, asset, description, order, callbackUrl, returnUrl });
-    } catch (_) {
-      uri = undefined;
-    }
-  }
 
   return removeUndefined({
     id,
-    watchToken: normalizeText(candidate.watchToken ?? candidate.watch_token, 160),
     status,
     address,
     amount,
@@ -241,9 +157,6 @@ function normalizeInvoice(value: unknown): SalPayInvoice | null {
     asset,
     order,
     description,
-    uri,
-    callbackUrl,
-    returnUrl,
     txid: normalizeHex(candidate.txid),
     receivedAtomic: normalizeAtomic(candidate.receivedAtomic ?? candidate.received_atomic, { allowZero: true }),
     confirmations: normalizeConfirmations(candidate.confirmations),
@@ -253,7 +166,6 @@ function normalizeInvoice(value: unknown): SalPayInvoice | null {
     updatedAt,
     expiresAt: normalizeIso(candidate.expiresAt ?? candidate.expires_at),
     paidAt: normalizeIso(candidate.paidAt ?? candidate.paid_at),
-    fingerprint: normalizeText(candidate.fingerprint, 1024),
   });
 }
 

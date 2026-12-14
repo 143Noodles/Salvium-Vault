@@ -4009,7 +4009,7 @@ export class WalletService {
           sendStage: 'wasm_result',
         }, 'warn');
         if (requireTxKey) {
-          throw new Error(`Transaction key returned by WASM is ${txKeyState}; SalPay proof flow cannot continue`);
+          throw new Error(`Transaction key returned by WASM is ${txKeyState}; a transaction proof cannot be created`);
         }
       }
 

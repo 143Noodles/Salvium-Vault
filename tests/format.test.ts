@@ -9,6 +9,8 @@
 
 import { describe, it, expect } from 'vitest';
 import {
+  amountToAtomic,
+  atomicToAmount,
   formatSAL,
   formatSALWithUnit,
   formatSAL3,
@@ -16,6 +18,20 @@ import {
 } from '../utils/format';
 
 describe('Format Utilities', () => {
+  it('converts display amounts to atomic units without floating point math', () => {
+    expect(amountToAtomic('1')).toBe('100000000');
+    expect(amountToAtomic('0.00000001')).toBe('1');
+    expect(amountToAtomic('123.456')).toBe('12345600000');
+    expect(atomicToAmount('12345600000')).toBe('123.456');
+  });
+
+  it('rejects invalid amount forms', () => {
+    expect(() => amountToAtomic('0')).toThrow('greater than zero');
+    expect(() => amountToAtomic('-1')).toThrow('Invalid amount');
+    expect(() => amountToAtomic('1.123456789')).toThrow('Invalid amount');
+    expect(() => amountToAtomic('1e-8')).toThrow('Invalid amount');
+  });
+
   // ============================================================================
   // formatSAL Tests
   // ============================================================================

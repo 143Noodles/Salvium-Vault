@@ -9,10 +9,6 @@ const crypto = require('crypto');
 const fsSync = require('fs');
 const zlib = require('zlib');
 const { pipeline } = require('stream');
-const {
-    createRelayError,
-    relaySalPayCallback,
-} = require('./utils/salpayRelay.cjs');
 const { buildContentSecurityPolicy, uaSupportsModernCsp } = require('./utils/cspPolicy.cjs');
 const { fetchCanonicalTransactionHashes } = require('./utils/canonicalTxMembership.cjs');
 const { readGetBlocksPage, mergeGetBlocksPages } = require('./utils/epeeBlocksMerge.cjs');
@@ -107,7 +103,6 @@ const RATE_LIMIT_MAX_REQUESTS = Number(process.env.SALVIUM_RATE_LIMIT_MAX) > 0 ?
 const DAEMON_INFO_RATE_MAX = 1200; // 20/s per client — far above any legit poll, but a ceiling for cold-cache stampede
 const SCAN_READ_RATE_MAX = Math.max(1, Number.parseInt(process.env.SCAN_READ_RATE_LIMIT_MAX || '3000', 10) || 3000); // per-IP/min ceiling for bulk scan reads (csp/sparse/bulk). ~10-25x a real restore burst; env-overridable so prod can raise without redeploy.
 const RATE_LIMIT_TX_MAX = 500; // 500 transaction broadcasts per minute
-const RATE_LIMIT_SALPAY_CALLBACK_MAX = Math.max(1, Number.parseInt(process.env.SALPAY_CALLBACK_RATE_LIMIT_MAX || '60', 10) || 60); // SalPay callback relay requests per minute
 const RATE_LIMIT_CLEANUP_INTERVAL = 300000; // Clean up every 5 minutes
 // Verbose binary-proxy hex logging; off by default (opt-in for debugging).
 const DEBUG_BINARY_PROXY = process.env.SALVIUM_DEBUG_BINARY_PROXY === '1';
@@ -330,8 +325,6 @@ function scheduleCustomNodeRevalidation(base) {
         .finally(() => { customNodeRevalInflight.delete(base); });
     customNodeRevalInflight.set(base, p);
 }
-const salPayCallbackRateLimit = rateLimitMiddleware(RATE_LIMIT_SALPAY_CALLBACK_MAX, 'salpay-callback');
-const salPayOrderRateLimit = rateLimitMiddleware(RATE_LIMIT_SALPAY_CALLBACK_MAX, 'salpay-order');
 const clientTelemetryRateLimit = rateLimitMiddleware(900, 'client-telemetry');
 const generalRateLimit = rateLimitMiddleware(RATE_LIMIT_MAX_REQUESTS, 'general');
 
@@ -420,16 +413,6 @@ const daemonRpcHttpsAgent = new https.Agent({
 
 console.log(`HTTP Agent Pool: maxSockets=${maxSocketsCalc}, maxFreeSockets=${maxFreeSocketsCalc} (based on ${cpuCount} CPU cores)`);
 
-const SALPAY_CALLBACK_TIMEOUT_MS = Math.min(
-    Math.max(Number.parseInt(process.env.SALPAY_CALLBACK_TIMEOUT_MS || '15000', 10) || 15000, 1000),
-    30000
-);
-const SALPAY_AGENT_URL = (process.env.SALPAY_AGENT_URL || '').replace(/\/+$/, '');
-const SALPAY_AGENT_PUBLIC_BASE_URL = (process.env.SALPAY_AGENT_PUBLIC_BASE_URL || '').replace(/\/+$/, '');
-const SALPAY_AGENT_TIMEOUT_MS = Math.min(
-    Math.max(Number.parseInt(process.env.SALPAY_AGENT_TIMEOUT_MS || '15000', 10) || 15000, 1000),
-    30000
-);
 var axiosInstance = axios.create({
     httpAgent: httpAgent,
     httpsAgent: httpsAgent,
@@ -6839,103 +6822,19 @@ function getPublicRequestOrigin(req) {
     const proto = getFirstHeaderValue(req.headers['x-forwarded-proto']) || req.protocol || (req.secure ? 'https' : 'http');
     const host = getFirstHeaderValue(req.headers['x-forwarded-host']) || req.headers.host;
     if (!host) {
-        throw createRelayError('Unable to infer public request host', 400);
+        throw new Error('Unable to infer public request host');
     }
     return `${proto}://${host}`;
 }
-function getSalPayAgentPublicBase(req) {
-    if (SALPAY_AGENT_PUBLIC_BASE_URL) return SALPAY_AGENT_PUBLIC_BASE_URL;
-    return `${getPublicRequestOrigin(req)}/api/salpay/orders`;
-}
-async function proxySalPayAgentRequest(req, res, targetPath) {
-    const requestId = generateSecureId(8);
-    if (!SALPAY_AGENT_URL) {
-        return res.status(503).json({
-            attempted: false,
-            ok: false,
-            error: 'SalPay receive verifier is not configured',
-        });
-    }
-    try {
-        const method = req.method.toUpperCase();
-        const response = await axiosInstance({
-            method,
-            url: `${SALPAY_AGENT_URL}${targetPath}`,
-            params: req.query,
-            data: method === 'GET' || method === 'HEAD' ? undefined : req.body,
-            headers: {
-                Accept: 'application/json',
-                'Content-Type': 'application/json',
-                'X-SalPay-Public-Base-Url': getSalPayAgentPublicBase(req),
-                'X-Request-ID': req.headers['x-request-id'] || requestId,
-            },
-            timeout: SALPAY_AGENT_TIMEOUT_MS,
-            validateStatus: () => true,
-            maxBodyLength: 64 * 1024,
-            maxContentLength: 128 * 1024,
-        });
-        return res.status(response.status).json(response.data);
-    } catch (error) {
-        const timedOut = error?.code === 'ECONNABORTED' || error?.message === 'timeout';
-        console.warn(`[SalPay Agent ${requestId}] Proxy failed: ${timedOut ? 'timed out' : error.message}`);
-        return res.status(502).json({
-            attempted: false,
-            ok: false,
-            error: timedOut ? 'SalPay receive verifier timed out' : 'SalPay receive verifier failed',
-        });
-    }
-}
-app.post('/api/salpay/callback', salPayCallbackRateLimit, async (req, res) => {
-    const requestId = generateSecureId(8);
-    try {
-        if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
-            throw createRelayError('SalPay callback relay body must be an object', 400);
-        }
 
-        const result = await relaySalPayCallback(req.body, {
-            httpClient: axiosInstance,
-            timeoutMs: SALPAY_CALLBACK_TIMEOUT_MS,
-        });
-
-        if (!result.ok) {
-            console.warn(`[SalPay Relay ${requestId}] ${result.error}`);
-        }
-
-        return res.json(result);
-    } catch (error) {
-        const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 502;
-        if (statusCode >= 400 && statusCode < 500) {
-            console.warn(`[SalPay Relay ${requestId}] Rejected callback relay request: ${error.message}`);
-            return res.status(statusCode).json({
-                attempted: false,
-                ok: false,
-                error: error.message,
-            });
-        }
-
-        const timedOut = error?.code === 'ECONNABORTED' || error?.message === 'timeout';
-        console.warn(`[SalPay Relay ${requestId}] Callback relay failed: ${timedOut ? 'timed out' : error.message}`);
-        return res.json({
-            attempted: true,
-            ok: false,
-            error: timedOut ? 'Callback relay timed out' : 'Callback relay failed',
-        });
-    }
+// Retired clients can still submit orders and proofs. Never forward either.
+app.use('/api/salpay', (req, res) => {
+    res.set('Cache-Control', 'no-store').status(410).json({
+        ok: false,
+        error: 'SalPay has been discontinued. Do not send a payment for this request.',
+    });
 });
 
-
-app.post('/api/salpay/orders', salPayOrderRateLimit, async (req, res) => {
-    return proxySalPayAgentRequest(req, res, '/orders');
-});
-app.get('/api/salpay/orders/:orderId/status', generalRateLimit, async (req, res) => {
-    return proxySalPayAgentRequest(req, res, `/orders/${encodeURIComponent(req.params.orderId)}/status`);
-});
-app.delete('/api/salpay/orders/:orderId', generalRateLimit, async (req, res) => {
-    return proxySalPayAgentRequest(req, res, `/orders/${encodeURIComponent(req.params.orderId)}`);
-});
-app.post('/api/salpay/orders/:orderId/callback', salPayCallbackRateLimit, async (req, res) => {
-    return proxySalPayAgentRequest(req, res, `/orders/${encodeURIComponent(req.params.orderId)}/callback`);
-});
 const SERVER_BUILD_TIME = new Date().toISOString();
 const SERVER_VERSION = "8.2.16-20260612";
 
