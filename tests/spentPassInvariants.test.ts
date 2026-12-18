@@ -24,3 +24,59 @@ describe('spent-pass prevention invariants', () => {
     expect(offenders).toEqual([]);
   });
 });
+
+import { filterReleasableOptimisticKeyImages } from '../utils/scanPolicy';
+
+describe('optimistic spent reverse-audit mempool protection', () => {
+  const kiA = 'a'.repeat(64);
+  const kiB = 'b'.repeat(64);
+  const txHash1 = '1'.repeat(64);
+  const now = 1_800_000_000_000;
+
+  it('protects optimistic key images while the broadcast tx is still in the mempool', () => {
+    const res = filterReleasableOptimisticKeyImages({
+      candidateKeyImages: [kiA],
+      pendingTransactions: [{ txHash: txHash1, status: 'broadcast', timestamp: now - 10 * 60 * 1000, address: 'SC1addr', spentKeyImages: [kiA] }],
+      walletAddress: 'SC1addr',
+      mempoolTxHashes: new Set([txHash1]),
+      nowMs: now,
+    });
+    expect(res.releasable).toEqual([]);
+    expect(res.protectedByMempool).toEqual([kiA]);
+  });
+
+  it('protects freshly broadcast optimistic key images during propagation grace', () => {
+    const res = filterReleasableOptimisticKeyImages({
+      candidateKeyImages: [kiA],
+      pendingTransactions: [{ txHash: txHash1, status: 'broadcast', timestamp: now - 30 * 1000, address: 'SC1addr', spentKeyImages: [kiA] }],
+      walletAddress: 'SC1addr',
+      mempoolTxHashes: new Set(),
+      nowMs: now,
+    });
+    expect(res.releasable).toEqual([]);
+    expect(res.protectedByGrace).toEqual([kiA]);
+  });
+
+  it('holds optimistic key images during fallback grace if mempool fetch fails', () => {
+    const res = filterReleasableOptimisticKeyImages({
+      candidateKeyImages: [kiA],
+      pendingTransactions: [{ txHash: txHash1, status: 'broadcast', timestamp: now - 5 * 60 * 1000, address: 'SC1addr', spentKeyImages: [kiA] }],
+      walletAddress: 'SC1addr',
+      mempoolTxHashes: null,
+      nowMs: now,
+    });
+    expect(res.releasable).toEqual([]);
+    expect(res.protectedByGrace).toEqual([kiA]);
+  });
+
+  it('releases evicted broadcast key images once absent from mempool and past propagation grace', () => {
+    const res = filterReleasableOptimisticKeyImages({
+      candidateKeyImages: [kiA, kiB],
+      pendingTransactions: [{ txHash: txHash1, status: 'broadcast', timestamp: now - 5 * 60 * 1000, address: 'SC1addr', spentKeyImages: [kiA] }],
+      walletAddress: 'SC1addr',
+      mempoolTxHashes: new Set(),
+      nowMs: now,
+    });
+    expect(res.releasable).toEqual([kiA, kiB]);
+  });
+});

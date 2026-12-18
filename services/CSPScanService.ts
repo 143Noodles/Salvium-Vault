@@ -1,5 +1,7 @@
 import { auditReturnHeight } from '../utils/auditReturnHeight';
-import { spentIndexCoverageHeight } from '../utils/scanPolicy';
+import { spentIndexCoverageHeight ,
+  filterReleasableOptimisticKeyImages,
+} from '../utils/scanPolicy';
 import { createActiveClock, setActiveTimeout } from '../utils/activeTime';
 import { isBundledNativeRuntime, BUNDLED_API_BASE } from '../utils/bundledRuntime';
 import { debugLog, debugWarn } from '../utils/debug';
@@ -3441,16 +3443,69 @@ class CSPScanService {
             try {
               const optimisticCsv = (await (wallet as any).call('get_optimistic_spent_key_images_csv').catch(() => '')) || '';
               if (optimisticCsv && String(optimisticCsv).length >= 64) {
-                const chainSpentKis = new Set(spentMatches.map(s => s.ki));
-                const toRelease = String(optimisticCsv).split(',').filter(ki => ki && ki.length === 64 && !chainSpentKis.has(ki));
-                if (toRelease.length > 0) {
-                  const released = await (wallet as any).call('release_unspent_key_images', [toRelease.join(',')]);
-                  emitScanTelemetry('scan.optimistic_spent_released', {
-                    count: Number(released) || 0,
-                    candidates: toRelease.length,
-                    scanWindowStart: spentIndexStartHeight,
-                    scanWindowEnd: endHeight,
-                  }, 'warn');
+                const chainSpentKis = new Set(spentMatches.map(s => s.ki.toLowerCase()));
+                const rawCandidates = String(optimisticCsv)
+                  .split(',')
+                  .map(ki => ki.trim().toLowerCase())
+                  .filter(ki => ki.length === 64 && !chainSpentKis.has(ki));
+                if (rawCandidates.length > 0) {
+                  const { walletService: wsMod } = await import('./WalletService');
+                  const pendingTxs = wsMod.getPendingTransactions();
+                  const activeAddress = wsMod.getAddress();
+
+                  // Clean up locally stored broadcast entries whose inputs are now confirmed on chain.
+                  if (typeof localStorage !== 'undefined') {
+                    for (const ptx of pendingTxs) {
+                      if (ptx?.status === 'broadcast' && ptx.txHash && Array.isArray(ptx.spentKeyImages) && ptx.spentKeyImages.length > 0) {
+                        if (ptx.spentKeyImages.some(ki => chainSpentKis.has(String(ki || '').toLowerCase()))) {
+                          try { localStorage.removeItem(`pending_tx_${ptx.txHash}`); } catch {}
+                        }
+                      }
+                    }
+                  }
+
+                  const candidateSet = new Set(rawCandidates);
+                  const hasMatchingBroadcast = pendingTxs.some(
+                    ptx => ptx?.status === 'broadcast'
+                      && Array.isArray(ptx.spentKeyImages)
+                      && ptx.spentKeyImages.some(ki => candidateSet.has(String(ki || '').toLowerCase()))
+                  );
+
+                  let mempoolTxHashes: Set<string> | null = null;
+                  if (hasMatchingBroadcast) {
+                    try {
+                      const mpResp = await fetchWithTimeout('/api/wallet/mempool-hashes', {}, 5000);
+                      if (mpResp.ok) {
+                        const mpJson = await mpResp.json();
+                        if (mpJson && mpJson.status === 'OK' && Array.isArray(mpJson.tx_hashes)) {
+                          mempoolTxHashes = new Set(
+                            mpJson.tx_hashes.map((h: unknown) => String(h || '').trim().toLowerCase()).filter(Boolean)
+                          );
+                        }
+                      }
+                    } catch {
+                      mempoolTxHashes = null;
+                    }
+                  }
+
+                  const { releasable, protectedByMempool, protectedByGrace } = filterReleasableOptimisticKeyImages({
+                    candidateKeyImages: rawCandidates,
+                    pendingTransactions: pendingTxs,
+                    walletAddress: activeAddress,
+                    mempoolTxHashes,
+                  });
+
+                  if (releasable.length > 0) {
+                    const released = await (wallet as any).call('release_unspent_key_images', [releasable.join(',')]);
+                    emitScanTelemetry('scan.optimistic_spent_released', {
+                      count: Number(released) || 0,
+                      candidates: releasable.length,
+                      protectedMempool: protectedByMempool.length,
+                      protectedGrace: protectedByGrace.length,
+                      scanWindowStart: spentIndexStartHeight,
+                      scanWindowEnd: endHeight,
+                    }, 'warn');
+                  }
                 }
               }
             } catch {

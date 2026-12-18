@@ -248,6 +248,8 @@ function rateLimitMiddleware(maxRequests = RATE_LIMIT_MAX_REQUESTS, scope = 'gen
                     path.startsWith('/vault/api/wallet/get_output_count') ||
                     path.startsWith('/api/wallet/get-spent-index') ||
                     path.startsWith('/vault/api/wallet/get-spent-index') ||
+                    path.startsWith('/api/wallet/mempool-hashes') ||
+                    path.startsWith('/vault/api/wallet/mempool-hashes') ||
                     path.startsWith('/api/wasm-info') ||
                     path.startsWith('/vault/api/wasm-info')
                 )
@@ -5999,7 +6001,7 @@ const DAEMON_RPC_ALLOW_METHODS = new Set([
     'get_info', 'get_height', 'getheight', 'get_block', 'getblock',
     'get_blocks', 'getblocks', 'get_blocks.bin', 'getblocks.bin', 'get_blocks_by_height.bin',
     'get_block_count', 'getblockcount', 'on_get_block_hash', 'on_getblockhash',
-    'get_block_header_by_height', 'get_block_header_by_hash', 'get_block_headers_range',
+    'get_block_header_by_height', 'get_block_header_by_hash', 'get_block_headers_range', 'getblockheadersrange',
     'get_last_block_header', 'get_transactions', 'gettransactions',
     'get_transaction_pool_hashes', 'get_transaction_pool_hashes.bin', 'get_transaction_pool_stats',
     'get_txpool_backlog', 'get_outs', 'get_outs.bin', 'get_output_distribution',
@@ -10919,6 +10921,55 @@ app.get(['/api/csp-wasm', '/vault/api/csp-wasm'], async (req, res) => {
     }
 });
 
+let cachedMempoolHashesResp = { fetchedAt: 0, hashes: null };
+app.get(['/api/wallet/mempool-hashes', '/vault/api/wallet/mempool-hashes'], async (req, res) => {
+    res.header('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-store');
+    const now = Date.now();
+    if (cachedMempoolHashesResp.hashes !== null && (now - cachedMempoolHashesResp.fetchedAt) < 3000) {
+        return res.status(200).json({ status: 'OK', tx_hashes: cachedMempoolHashesResp.hashes });
+    }
+    try {
+        const DAEMON_URL = pickDaemonNode();
+        const base = DAEMON_URL.replace(/\/$/, '');
+        const response = await axiosInstance({
+            method: 'POST',
+            url: base + '/get_transaction_pool_hashes',
+            headers: { 'Content-Type': 'application/json' },
+            data: {},
+            timeout: 10000
+        });
+        const body = response.data && typeof response.data === 'object' ? response.data : {};
+        if (body.status !== 'OK') {
+            return res.status(502).json({ error: 'Invalid get_transaction_pool_hashes response' });
+        }
+        let hashes;
+        if (Object.prototype.hasOwnProperty.call(body, 'tx_hashes')) {
+            hashes = Array.isArray(body.tx_hashes)
+                ? body.tx_hashes.map(h => String(h || '').trim().toLowerCase()).filter(h => /^[0-9a-f]{64}$/.test(h))
+                : [];
+        } else {
+            const statsResp = await axiosInstance({
+                method: 'POST',
+                url: base + '/get_transaction_pool_stats',
+                headers: { 'Content-Type': 'application/json' },
+                data: {},
+                timeout: 10000
+            });
+            const txsTotal = Number(statsResp.data?.pool_stats?.txs_total);
+            if (!Number.isSafeInteger(txsTotal) || txsTotal !== 0) {
+                return res.status(502).json({ error: 'Mempool hashes omitted for non-empty pool' });
+            }
+            hashes = [];
+        }
+        cachedMempoolHashesResp = { fetchedAt: Date.now(), hashes };
+        return res.status(200).json({ status: 'OK', tx_hashes: hashes });
+    } catch (error) {
+        const status = error.response?.status || 502;
+        return res.status(status).json({ error: error.message || 'Failed to fetch mempool hashes' });
+    }
+});
+
 app.get(['/api/wallet-rpc/getheight', '/getheight'], async (req, res) => {
     res.header('Access-Control-Allow-Origin', '*');
     try {
@@ -12781,8 +12832,14 @@ app.post(['/api/wallet/sendrawtransaction', '/vault/api/wallet/sendrawtransactio
         if (response.data.status === 'OK' || response.data.status === 'ok') {
             console.log(`[Wallet API] Transaction broadcast successful`);
         } else {
+            const rejectionFlags = [
+                'double_spend', 'invalid_input', 'invalid_output', 'overspend',
+                'fee_too_low', 'low_mixin', 'sanity_check_failed', 'too_big',
+                'too_few_outputs', 'tx_extra_too_big', 'not_relayed', 'not_rct'
+            ].filter(flag => response.data && response.data[flag] === true);
+            const rejectionDetail = response.data.reason || response.data.error || (rejectionFlags.length ? rejectionFlags.join(', ') : 'unknown');
             console.warn(`[Wallet API] Transaction broadcast REJECTED:`, JSON.stringify(response.data, null, 2));
-            console.warn(`[Wallet API] Rejection reason: ${response.data.reason || response.data.error || 'unknown'}`);
+            console.warn(`[Wallet API] Rejection reason: ${rejectionDetail}`);
         }
 
         res.json(response.data);
@@ -15395,7 +15452,9 @@ if (true) {
         setTimeout(() => process.exit(1), 100);
     });
     const LISTEN_HOST = SALVIUM_DESKTOP_SIDECAR ? '127.0.0.1' : '0.0.0.0';
-    app.listen(PORT, LISTEN_HOST, () => {
+    const httpServer = app.listen(PORT, LISTEN_HOST, () => {
+        httpServer.keepAliveTimeout = 65000;
+        httpServer.headersTimeout = 66000;
         console.log(`Salvium Vault Backend running on ${LISTEN_HOST}:${PORT}`);
         console.log(`Salvium RPC Nodes: ${RPC_NODES.join(', ')}`);
         console.log(`\nWallet API Endpoints:`);

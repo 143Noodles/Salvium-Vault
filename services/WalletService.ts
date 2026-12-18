@@ -3338,14 +3338,27 @@ export class WalletService {
     }
   }
 
-  private storePendingTransaction(txHash: string, txBlob: string, status: string): void {
+  private storePendingTransaction(
+    txHash: string,
+    txBlob: string,
+    status: string,
+    spentKeyImages?: string[]
+  ): void {
     try {
+      const normalizedSpentKeyImages = Array.isArray(spentKeyImages)
+        ? Array.from(new Set(
+            spentKeyImages
+              .map((ki) => String(ki || "").trim().toLowerCase())
+              .filter((ki) => ki.length === 64)
+          ))
+        : [];
       const pending = {
         txHash,
         txBlob,
         status,
         timestamp: Date.now(),
-        address: this.getAddress()
+        address: this.getAddress(),
+        ...(normalizedSpentKeyImages.length > 0 ? { spentKeyImages: normalizedSpentKeyImages } : {})
       };
       const key = `pending_tx_${txHash}`;
       localStorage.setItem(key, JSON.stringify(pending));
@@ -3365,7 +3378,7 @@ export class WalletService {
     }
   }
 
-  getPendingTransactions(): Array<{ txHash: string; txBlob: string; status: string; timestamp: number; address?: string }> {
+  getPendingTransactions(): Array<{ txHash: string; txBlob: string; status: string; timestamp: number; address?: string; spentKeyImages?: string[] }> {
     try {
       const keys = Object.keys(localStorage).filter(k => k.startsWith('pending_tx_'));
       return keys.map(k => {
@@ -4101,7 +4114,7 @@ export class WalletService {
             const broadcastResult = await broadcastResponse.json();
 
             if (broadcastResult.status === 'OK') {
-              this.storePendingTransaction(broadcastTx.txHash, broadcastTx.txBlob, 'broadcast');
+              this.storePendingTransaction(broadcastTx.txHash, broadcastTx.txBlob, 'broadcast', Object.keys(broadcastTx.selectedSpentKeyImages || {}));
               broadcastSuccessCount++;
               reportAssetDiagnostic('asset.send_broadcast_completed', {
                 tokenShape: getTokenShape(sentDetails.assetType || requestedAssetType || 'SAL1'),
@@ -4716,7 +4729,7 @@ export class WalletService {
           const broadcastResult = await broadcastResponse.json();
 
           if (broadcastResult.status === 'OK') {
-            this.storePendingTransaction(txHash, txBlob, 'broadcast');
+            this.storePendingTransaction(txHash, txBlob, 'broadcast', Object.keys(selectedSpentKeyImages || {}));
             await this.applyPostBroadcastLocalMarking(txBlob, selectedSpentKeyImages, txHash, 'stake');
             this.invalidateStateSnapshot();
             reportAssetDiagnostic('task.completed', {

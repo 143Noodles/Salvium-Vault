@@ -424,3 +424,94 @@ export function isCoverageStallBackingOff(
 ): boolean {
   return !!stall && nativeWalletHeight <= stall.provenHeight && nowMs < stall.retryAtMs;
 }
+
+export interface PendingBroadcastSpentRecord {
+  txHash?: string;
+  status?: string;
+  timestamp?: number;
+  address?: string;
+  spentKeyImages?: string[];
+}
+
+export const OPTIMISTIC_SPENT_PROPAGATION_GRACE_MS = 2 * 60 * 1000;
+export const OPTIMISTIC_SPENT_MEMPOOL_UNAVAILABLE_GRACE_MS = 15 * 60 * 1000;
+
+/**
+ * Filter optimistic spent key images that are safe for the reverse-audit to release.
+ * Key images belonging to a locally broadcast transaction that is still in the daemon
+ * mempool (or within a short propagation grace window) must NOT be released, even if
+ * the confirmed on-chain spent index does not include them yet.
+ */
+export function filterReleasableOptimisticKeyImages(params: {
+  candidateKeyImages: string[];
+  pendingTransactions: PendingBroadcastSpentRecord[];
+  walletAddress?: string | null;
+  mempoolTxHashes: ReadonlySet<string> | null;
+  nowMs?: number;
+  propagationGraceMs?: number;
+  mempoolUnavailableGraceMs?: number;
+}): { releasable: string[]; protectedByMempool: string[]; protectedByGrace: string[] } {
+  const nowMs = params.nowMs ?? Date.now();
+  const propagationGraceMs = params.propagationGraceMs ?? OPTIMISTIC_SPENT_PROPAGATION_GRACE_MS;
+  const mempoolUnavailableGraceMs = params.mempoolUnavailableGraceMs ?? OPTIMISTIC_SPENT_MEMPOOL_UNAVAILABLE_GRACE_MS;
+  const normalizedWalletAddress = (params.walletAddress || "").trim();
+
+  const kiToBroadcasts = new Map<string, Array<{ txHash: string; timestamp: number }>>();
+  for (const tx of params.pendingTransactions || []) {
+    if (!tx || tx.status !== "broadcast") continue;
+    const txAddr = (tx.address || "").trim();
+    if (normalizedWalletAddress && txAddr && txAddr !== normalizedWalletAddress) continue;
+    const txHash = String(tx.txHash || "").trim().toLowerCase();
+    const timestamp = Number(tx.timestamp) || 0;
+    const kis = Array.isArray(tx.spentKeyImages) ? tx.spentKeyImages : [];
+    for (const rawKi of kis) {
+      const ki = String(rawKi || "").trim().toLowerCase();
+      if (ki.length !== 64) continue;
+      let list = kiToBroadcasts.get(ki);
+      if (!list) {
+        list = [];
+        kiToBroadcasts.set(ki, list);
+      }
+      list.push({ txHash, timestamp });
+    }
+  }
+
+  const releasable: string[] = [];
+  const protectedByMempool: string[] = [];
+  const protectedByGrace: string[] = [];
+
+  for (const rawKi of params.candidateKeyImages || []) {
+    const ki = String(rawKi || "").trim().toLowerCase();
+    if (ki.length !== 64) continue;
+    const matches = kiToBroadcasts.get(ki);
+    if (!matches || matches.length === 0) {
+      releasable.push(ki);
+      continue;
+    }
+
+    let inMempool = false;
+    let inGrace = false;
+    for (const entry of matches) {
+      if (params.mempoolTxHashes !== null && entry.txHash && params.mempoolTxHashes.has(entry.txHash)) {
+        inMempool = true;
+        break;
+      }
+      const ageMs = entry.timestamp > 0 ? Math.max(0, nowMs - entry.timestamp) : Number.POSITIVE_INFINITY;
+      if (ageMs < propagationGraceMs) {
+        inGrace = true;
+      } else if (params.mempoolTxHashes === null && ageMs < mempoolUnavailableGraceMs) {
+        inGrace = true;
+      }
+    }
+
+    if (inMempool) {
+      protectedByMempool.push(ki);
+    } else if (inGrace) {
+      protectedByGrace.push(ki);
+    } else {
+      releasable.push(ki);
+    }
+  }
+
+  return { releasable, protectedByMempool, protectedByGrace };
+}
